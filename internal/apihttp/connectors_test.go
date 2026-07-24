@@ -1,6 +1,7 @@
 package apihttp
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/connector"
 )
 
@@ -159,7 +161,14 @@ func TestConnectorLifecycle(t *testing.T) {
 
 func TestConnectorManagementRequiresAdmin(t *testing.T) {
 	s := fullServer(t)
-	s.AdminPassword = "hunter2"
+	// Configure a real basic-auth chain and DON'T allow insecure, so the admin
+	// gate is enforced.
+	ch, err := adminauth.New(context.Background(), adminauth.Config{BasicPassword: "hunter2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Admin = ch
+	s.AdminAllowInsecure = false
 	h := s.handler()
 
 	if rr := do(t, h, "POST", "/v1/connectors", `{"name":"x","callbackUrl":"http://cb","agent":{"name":"gcp-cost"}}`); rr.Code != 401 {

@@ -29,6 +29,7 @@ import (
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
 	"github.com/traego/kube-claw/internal/apihttp"
+	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
 	"github.com/traego/kube-claw/internal/artifacts"
 	"github.com/traego/kube-claw/internal/controller"
@@ -56,12 +57,13 @@ func init() {
 }
 
 func main() {
-	var dataDir, probeAddr, apiAddr, uiAddr, uiBaseURL, runnerImage, selfURL, anthropicSecret, defaultAgent, logFormat, cloudBaseImages string
+	var dataDir, probeAddr, apiAddr, adminAddr, uiAddr, uiBaseURL, runnerImage, selfURL, anthropicSecret, defaultAgent, logFormat, cloudBaseImages string
 	var enableRouter bool
 	var artifactTTL, artifactMaxTTL time.Duration
 	flag.StringVar(&dataDir, "data-dir", "/var/lib/claw", "directory for the SQLite store")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe bind address")
-	flag.StringVar(&apiAddr, "api-bind-address", ":8443", "HTTP API bind address")
+	flag.StringVar(&apiAddr, "api-bind-address", ":8443", "agent-facing HTTP API bind address (runner callbacks; reachable by agent pods)")
+	flag.StringVar(&adminAddr, "admin-bind-address", ":8444", "admin HTTP bind address (/ui + privileged /v1; NOT reachable by agent pods)")
 	flag.StringVar(&uiAddr, "ui-bind-address", ":8090", "secret-intake UI bind address (separate listener)")
 	flag.StringVar(&uiBaseURL, "ui-base-url", "http://localhost:8090", "public base URL of the intake UI (for returned links)")
 	flag.StringVar(&runnerImage, "runner-image", "kube-claw-runner:dev", "image used for agent run Jobs")
@@ -221,8 +223,29 @@ func main() {
 		log.Info("self-update coordinator enabled", "controlplane", cpName)
 	}
 
-	// HTTP API (uncached reader so /v1/agents works without waiting on caches).
-	if err := mgr.Add(&apihttp.Server{
+	// Admin authenticator chain (OIDC and/or legacy CLAW_ADMIN_PASSWORD). Fails
+	// closed when nothing is configured, unless CLAW_ADMIN_ALLOW_INSECURE=true.
+	allowInsecure := os.Getenv("CLAW_ADMIN_ALLOW_INSECURE") == "true"
+	adminChain, err := adminauth.New(context.Background(), adminauth.Config{
+		BasicPassword:      os.Getenv("CLAW_ADMIN_PASSWORD"),
+		OIDCIssuer:         os.Getenv("CLAW_OIDC_ISSUER"),
+		OIDCClientID:       os.Getenv("CLAW_OIDC_CLIENT_ID"),
+		OIDCClientSecret:   os.Getenv("CLAW_OIDC_CLIENT_SECRET"),
+		OIDCRedirectURL:    os.Getenv("CLAW_OIDC_REDIRECT_URL"),
+		OIDCAllowedDomains: splitAndTrim(os.Getenv("CLAW_OIDC_ALLOWED_DOMAINS")),
+		CookieKey:          []byte(os.Getenv("CLAW_ADMIN_SESSION_KEY")),
+		SecureCookies:      os.Getenv("CLAW_ADMIN_INSECURE_COOKIES") != "true",
+	})
+	if err != nil {
+		log.Error(err, "unable to configure admin authentication")
+		os.Exit(1)
+	}
+	if !adminChain.Configured() && !allowInsecure {
+		log.Info("WARNING: admin surface has no authentication configured; it will FAIL CLOSED. Set OIDC (CLAW_OIDC_*) or CLAW_ADMIN_PASSWORD, or CLAW_ADMIN_ALLOW_INSECURE=true for local dev.")
+	}
+
+	// The shared Server holds handlers + services for both listeners.
+	apiSrv := &apihttp.Server{
 		Addr:                  apiAddr,
 		Store:                 st,
 		Reader:                mgr.GetAPIReader(),
@@ -236,11 +259,21 @@ func main() {
 		Models:                modelSvc,
 		Router:                slackRt,
 		Notifier:              slackNotifier,
-		AdminPassword:         os.Getenv("CLAW_ADMIN_PASSWORD"),
+		Admin:                 adminChain,
+		AdminAllowInsecure:    allowInsecure,
 		EnableFakeSlackEvents: os.Getenv("CLAW_ENABLE_FAKE_SLACK") == "true",
 		Upgrades:              upgradeOrNil(upgradeCoord),
-	}); err != nil {
+	}
+	// Agent-facing listener (runner callbacks; uncached reader so /v1/agents works
+	// without waiting on caches).
+	if err := mgr.Add(apiSrv); err != nil {
 		log.Error(err, "unable to add HTTP API server")
+		os.Exit(1)
+	}
+	// Admin listener — same handlers/services, separate port, gated by adminChain
+	// and isolated from agent pods by NetworkPolicy.
+	if err := mgr.Add(&apihttp.AdminServer{Addr: adminAddr, Server: apiSrv}); err != nil {
+		log.Error(err, "unable to add admin HTTP server")
 		os.Exit(1)
 	}
 
@@ -489,6 +522,17 @@ func deriveCloudImage(runnerImage, cloud string) string {
 		return ""
 	}
 	return strings.Replace(runnerImage, marker, "kube-claw-"+cloud, 1)
+}
+
+// splitAndTrim splits a comma-separated list, trimming and dropping empties.
+func splitAndTrim(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // parseImageOverrides parses "gcloud=ref,aws=ref" into a name→image map.
