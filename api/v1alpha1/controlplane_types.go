@@ -178,16 +178,10 @@ type ControllerConfig struct {
 	// +optional
 	AdminSecretName string `json:"adminSecretName,omitempty"`
 
-	// OIDC enables OpenID Connect single sign-on for the admin surface. When set
-	// (issuer + clientID + a client-secret source), browsers authenticate via the
-	// IdP; the basic-auth password still works for the CLI/CI. Leaving OIDC unset
-	// falls back to basic auth; with neither, the admin surface fails closed.
-	// +optional
-	OIDC *OIDCConfig `json:"oidc,omitempty"`
-
-	// AdminAllowInsecure runs the admin surface open when NO authentication is
-	// configured (local/dev only). Without it, an unconfigured admin surface
-	// fails closed.
+	// AdminAllowInsecure runs the admin surface open when no admin account exists
+	// (local/dev only). OIDC SSO is configured at RUNTIME from the admin UI, not
+	// here. Without this flag and with no seeded admin, the admin surface fails
+	// closed.
 	// +optional
 	AdminAllowInsecure bool `json:"adminAllowInsecure,omitempty"`
 
@@ -207,30 +201,6 @@ type ControllerConfig struct {
 	// after creation, like any StatefulSet volumeClaimTemplate).
 	// +optional
 	Storage ControlPlaneStorage `json:"storage,omitempty"`
-}
-
-// OIDCConfig configures OpenID Connect SSO for the admin surface.
-type OIDCConfig struct {
-	// Issuer is the OIDC issuer URL (discovery document root).
-	Issuer string `json:"issuer"`
-	// ClientID is the OAuth client id registered with the IdP.
-	ClientID string `json:"clientID"`
-	// ClientSecretName is a Secret holding the OAuth client secret under key
-	// "clientSecret".
-	// +optional
-	ClientSecretName string `json:"clientSecretName,omitempty"`
-	// RedirectURL is the callback URL registered with the IdP
-	// (https://<admin-host>/admin/auth/callback).
-	// +optional
-	RedirectURL string `json:"redirectURL,omitempty"`
-	// AllowedDomains restricts sign-in to these email domains (empty = any
-	// account the IdP authenticates).
-	// +optional
-	AllowedDomains []string `json:"allowedDomains,omitempty"`
-	// SessionSecretName is a Secret holding the admin session-cookie signing key
-	// under key "sessionKey" (empty = random per process).
-	// +optional
-	SessionSecretName string `json:"sessionSecretName,omitempty"`
 }
 
 // ArtifactsConfig mirrors the chart's controller.artifacts values.

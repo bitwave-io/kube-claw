@@ -2,7 +2,6 @@ package supervisor
 
 import (
 	"fmt"
-	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -79,31 +78,16 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 	if c.AdminAllowInsecure {
 		env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_ALLOW_INSECURE", Value: "true"})
 	}
-	if o := c.OIDC; o != nil {
-		env = append(env,
-			corev1.EnvVar{Name: "CLAW_OIDC_ISSUER", Value: o.Issuer},
-			corev1.EnvVar{Name: "CLAW_OIDC_CLIENT_ID", Value: o.ClientID},
-			corev1.EnvVar{Name: "CLAW_OIDC_REDIRECT_URL", Value: o.RedirectURL},
-			corev1.EnvVar{Name: "CLAW_OIDC_ALLOWED_DOMAINS", Value: strings.Join(o.AllowedDomains, ",")},
-		)
-		if o.ClientSecretName != "" {
-			env = append(env, corev1.EnvVar{Name: "CLAW_OIDC_CLIENT_SECRET", ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: o.ClientSecretName},
-					Key:                  "clientSecret",
-				},
-			}})
-		}
-		if o.SessionSecretName != "" {
-			env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_SESSION_KEY", ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: o.SessionSecretName},
-					Key:                  "sessionKey",
-					Optional:             ptr.To(true),
-				},
-			}})
-		}
-	}
+	// Admin session-cookie signing key (optional): a stable key keeps sign-in
+	// sessions alive across controller restarts. Absent = random per process.
+	// OIDC itself is configured at runtime from the admin UI (stored in the DB).
+	env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_SESSION_KEY", ValueFrom: &corev1.EnvVarSource{
+		SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "claw-admin"},
+			Key:                  "sessionKey",
+			Optional:             ptr.To(true),
+		},
+	}})
 	if cp.Spec.Slack.RoutesJSON != "" {
 		env = append(env, corev1.EnvVar{Name: "CLAW_SLACK_ROUTES", Value: cp.Spec.Slack.RoutesJSON})
 	}

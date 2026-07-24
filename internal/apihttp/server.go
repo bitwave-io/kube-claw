@@ -193,6 +193,14 @@ func (s *Server) adminHandler() http.Handler {
 		mux.HandleFunc("GET /ui/users", s.usersPage)
 		mux.HandleFunc("POST /ui/users", s.usersSubmit)
 	}
+	// Account + token JSON API (the `claw users` / `claw tokens` CLI).
+	mux.HandleFunc("GET /v1/users", s.apiListUsers)
+	mux.HandleFunc("POST /v1/users", s.apiCreateUser)
+	mux.HandleFunc("DELETE /v1/users/{name}", s.apiDeleteUser)
+	mux.HandleFunc("POST /v1/users/{name}/password", s.apiSetPassword)
+	mux.HandleFunc("GET /v1/users/{name}/tokens", s.apiListTokens)
+	mux.HandleFunc("POST /v1/users/{name}/tokens", s.apiCreateToken)
+	mux.HandleFunc("DELETE /v1/tokens/{id}", s.apiRevokeToken)
 
 	// Agents.
 	mux.HandleFunc("GET /v1/agents", s.listAgents)

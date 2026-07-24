@@ -33,25 +33,6 @@ spec:
     adminSecretName: {{ .Values.controller.adminSecretName }}
     adminAllowInsecure: {{ .Values.controller.adminAllowInsecure }}
     restrictAgentEgress: {{ .Values.controller.restrictAgentEgress }}
-    {{- with .Values.controller.oidc }}
-    {{- if .issuer }}
-    oidc:
-      issuer: {{ .issuer }}
-      clientID: {{ .clientID | quote }}
-      {{- with .clientSecretName }}
-      clientSecretName: {{ . }}
-      {{- end }}
-      {{- with .redirectURL }}
-      redirectURL: {{ . }}
-      {{- end }}
-      {{- with .allowedDomains }}
-      allowedDomains: {{ toJson . }}
-      {{- end }}
-      {{- with .sessionSecretName }}
-      sessionSecretName: {{ . }}
-      {{- end }}
-    {{- end }}
-    {{- end }}
     {{- with .Values.controller.artifacts }}
     artifacts:
       ttl: {{ .ttl }}

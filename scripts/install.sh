@@ -122,16 +122,21 @@ if [[ -n "$anth" ]]; then
   echo "  stored Anthropic key in Secret claw-anthropic-key (namespaces $AGENTS_NS, $NS)"
 fi
 
-# --- Admin dashboard password ------------------------------------------------
-# Basic-auth (user "admin") for the /ui admin dashboard. Blank => generate one.
-read -rsp "Admin dashboard password (blank to auto-generate): " admin; echo
+# --- Admin account password --------------------------------------------------
+# Seeds the initial "admin" account for the /ui sign-in page (consumed once on
+# first boot). Add more accounts, API tokens, and OIDC SSO later from /ui/users.
+# Blank => generate one. A random sessionKey keeps sign-in sessions alive across
+# controller restarts.
+read -rsp "Admin account password (blank to auto-generate): " admin; echo
 if [[ -z "$admin" ]]; then
   admin="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
   GENERATED_ADMIN="$admin"
 fi
+session_key="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)"
 kubectl -n "$NS" create secret generic claw-admin \
-  --from-literal=password="$admin" --dry-run=client -o yaml | kubectl apply -f -
-echo "  stored admin password in Secret claw-admin (user: admin)"
+  --from-literal=password="$admin" \
+  --from-literal=sessionKey="$session_key" --dry-run=client -o yaml | kubectl apply -f -
+echo "  seeded admin account in Secret claw-admin (username: admin) — sign in at /ui/login"
 
 # --- Public UI base URL (optional) -------------------------------------------
 # Used in the one-time secret-intake links the bot DMs. Default suits a local
