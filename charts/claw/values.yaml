@@ -86,9 +86,23 @@ controller:
   # image.runnerRepository + version (or the digest-pinned manifest ref on a
   # self-applied update) so controller and runner move in lockstep (§24.5).
   # Admin dashboard (/ui) basic-auth password is read from this Secret (key
-  # "password", user "admin"). Absent secret/key => the admin UI is unauthenticated.
+  # "password", user "admin"). Used by the CLI/CI, and as a fallback when OIDC is
+  # not configured. With NEITHER a password nor OIDC, the admin surface FAILS
+  # CLOSED (set adminAllowInsecure=true for local dev to keep it open).
   # scripts/install.sh creates it; create out-of-band otherwise.
   adminSecretName: claw-admin
+  # Run the admin surface open when NO auth is configured (local/dev only).
+  adminAllowInsecure: false
+  # OpenID Connect SSO for the admin dashboard (bring-your-own IdP). When set,
+  # browsers sign in via the IdP; the basic-auth password still works for CLI/CI.
+  # oidc:
+  #   issuer: https://accounts.google.com
+  #   clientID: "<oauth-client-id>"
+  #   clientSecretName: claw-oidc            # Secret with key "clientSecret"
+  #   redirectURL: https://claw.example.com/admin/auth/callback
+  #   allowedDomains: [bitwave.io]
+  #   sessionSecretName: claw-admin-session  # optional; Secret with key "sessionKey"
+  oidc: {}
   # In-cluster URL run pods use to reach the controller API.
   selfURL: http://claw-controller.claw-system.svc:8443
   # Public base URL of the secret-intake UI (used in returned links). Override to
@@ -119,6 +133,9 @@ controller:
 
 service:
   apiPort: 8443
+  # Admin surface (/ui dashboard + privileged /v1). Served on a separate listener
+  # that agent pods cannot reach (see networkpolicy.yaml).
+  adminPort: 8444
   metricsPort: 8080
   probePort: 8081
   uiPort: 8090

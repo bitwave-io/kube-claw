@@ -29,9 +29,11 @@ func newRootCmd() *cobra.Command {
 	root := &cobra.Command{Use: "claw", Short: "kube-claw control-plane CLI", SilenceUsage: true, SilenceErrors: true}
 	def := os.Getenv("CLAW_CONTROLLER_URL")
 	if def == "" {
-		def = "http://localhost:8443"
+		// The CLI drives admin routes, which live on the admin listener (:8444).
+		// Port-forward the controller's "admin" service port to reach it.
+		def = "http://localhost:8444"
 	}
-	root.PersistentFlags().StringVar(&controllerURL, "controller-url", def, "controller API base URL")
+	root.PersistentFlags().StringVar(&controllerURL, "controller-url", def, "controller admin API base URL")
 	root.AddCommand(newSecretCmd(), newRunCmd(), newRunsCmd(), newAgentsCmd(), newBaseImageCmd(), newPromptCmd(), newScheduleCmd(), newSettingsCmd(), newUpgradeCmd())
 	return root
 }

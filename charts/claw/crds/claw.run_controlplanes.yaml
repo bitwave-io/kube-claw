@@ -62,6 +62,12 @@ spec:
                 description: Controller carries the controller StatefulSet knobs (values
                   passthrough).
                 properties:
+                  adminAllowInsecure:
+                    description: |-
+                      AdminAllowInsecure runs the admin surface open when NO authentication is
+                      configured (local/dev only). Without it, an unconfigured admin surface
+                      fails closed.
+                    type: boolean
                   adminSecretName:
                     default: claw-admin
                     description: AdminSecretName holds the admin dashboard basic-auth
@@ -91,6 +97,47 @@ spec:
                     - console
                     - json
                     type: string
+                  oidc:
+                    description: |-
+                      OIDC enables OpenID Connect single sign-on for the admin surface. When set
+                      (issuer + clientID + a client-secret source), browsers authenticate via the
+                      IdP; the basic-auth password still works for the CLI/CI. Leaving OIDC unset
+                      falls back to basic auth; with neither, the admin surface fails closed.
+                    properties:
+                      allowedDomains:
+                        description: |-
+                          AllowedDomains restricts sign-in to these email domains (empty = any
+                          account the IdP authenticates).
+                        items:
+                          type: string
+                        type: array
+                      clientID:
+                        description: ClientID is the OAuth client id registered with
+                          the IdP.
+                        type: string
+                      clientSecretName:
+                        description: |-
+                          ClientSecretName is a Secret holding the OAuth client secret under key
+                          "clientSecret".
+                        type: string
+                      issuer:
+                        description: Issuer is the OIDC issuer URL (discovery document
+                          root).
+                        type: string
+                      redirectURL:
+                        description: |-
+                          RedirectURL is the callback URL registered with the IdP
+                          (https://<admin-host>/admin/auth/callback).
+                        type: string
+                      sessionSecretName:
+                        description: |-
+                          SessionSecretName is a Secret holding the admin session-cookie signing key
+                          under key "sessionKey" (empty = random per process).
+                        type: string
+                    required:
+                    - clientID
+                    - issuer
+                    type: object
                   replicas:
                     default: 1
                     format: int32
@@ -203,6 +250,13 @@ spec:
                   Service mirrors the chart's service ports (the Service object itself
                   stays Helm-rendered; the StatefulSet's containerPorts must match it).
                 properties:
+                  adminPort:
+                    default: 8444
+                    description: |-
+                      AdminPort serves the /ui dashboard and privileged /v1 routes on a separate
+                      listener that agent pods cannot reach (NetworkPolicy).
+                    format: int32
+                    type: integer
                   apiPort:
                     default: 8443
                     format: int32

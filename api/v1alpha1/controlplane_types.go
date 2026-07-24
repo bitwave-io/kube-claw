@@ -178,6 +178,19 @@ type ControllerConfig struct {
 	// +optional
 	AdminSecretName string `json:"adminSecretName,omitempty"`
 
+	// OIDC enables OpenID Connect single sign-on for the admin surface. When set
+	// (issuer + clientID + a client-secret source), browsers authenticate via the
+	// IdP; the basic-auth password still works for the CLI/CI. Leaving OIDC unset
+	// falls back to basic auth; with neither, the admin surface fails closed.
+	// +optional
+	OIDC *OIDCConfig `json:"oidc,omitempty"`
+
+	// AdminAllowInsecure runs the admin surface open when NO authentication is
+	// configured (local/dev only). Without it, an unconfigured admin surface
+	// fails closed.
+	// +optional
+	AdminAllowInsecure bool `json:"adminAllowInsecure,omitempty"`
+
 	// RestrictAgentEgress opts into the deny-east/west agent NetworkPolicy.
 	// +optional
 	RestrictAgentEgress bool `json:"restrictAgentEgress,omitempty"`
@@ -194,6 +207,30 @@ type ControllerConfig struct {
 	// after creation, like any StatefulSet volumeClaimTemplate).
 	// +optional
 	Storage ControlPlaneStorage `json:"storage,omitempty"`
+}
+
+// OIDCConfig configures OpenID Connect SSO for the admin surface.
+type OIDCConfig struct {
+	// Issuer is the OIDC issuer URL (discovery document root).
+	Issuer string `json:"issuer"`
+	// ClientID is the OAuth client id registered with the IdP.
+	ClientID string `json:"clientID"`
+	// ClientSecretName is a Secret holding the OAuth client secret under key
+	// "clientSecret".
+	// +optional
+	ClientSecretName string `json:"clientSecretName,omitempty"`
+	// RedirectURL is the callback URL registered with the IdP
+	// (https://<admin-host>/admin/auth/callback).
+	// +optional
+	RedirectURL string `json:"redirectURL,omitempty"`
+	// AllowedDomains restricts sign-in to these email domains (empty = any
+	// account the IdP authenticates).
+	// +optional
+	AllowedDomains []string `json:"allowedDomains,omitempty"`
+	// SessionSecretName is a Secret holding the admin session-cookie signing key
+	// under key "sessionKey" (empty = random per process).
+	// +optional
+	SessionSecretName string `json:"sessionSecretName,omitempty"`
 }
 
 // ArtifactsConfig mirrors the chart's controller.artifacts values.
@@ -234,6 +271,11 @@ type PortsConfig struct {
 	// +kubebuilder:default=8443
 	// +optional
 	APIPort int32 `json:"apiPort,omitempty"`
+	// AdminPort serves the /ui dashboard and privileged /v1 routes on a separate
+	// listener that agent pods cannot reach (NetworkPolicy).
+	// +kubebuilder:default=8444
+	// +optional
+	AdminPort int32 `json:"adminPort,omitempty"`
 	// +kubebuilder:default=8080
 	// +optional
 	MetricsPort int32 `json:"metricsPort,omitempty"`

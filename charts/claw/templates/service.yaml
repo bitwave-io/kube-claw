@@ -8,8 +8,8 @@ metadata:
   {{- if .Values.ui.ingress.gke.managedCert }}
   annotations:
     # Per-port health checks (BackendConfig) for the GKE Ingress LB: the ui port
-    # checks /ui/secret-intake/*, the api port checks /healthz — instead of "/".
-    cloud.google.com/backend-config: '{"ports": {"ui": "claw-ui-bc"{{ if .Values.ui.ingress.adminUI }}, "api": "claw-api-bc"{{ end }}}}'
+    # checks /ui/secret-intake/*, the admin port checks /admin/healthz — instead of "/".
+    cloud.google.com/backend-config: '{"ports": {"ui": "claw-ui-bc"{{ if .Values.ui.ingress.adminUI }}, "admin": "claw-admin-bc"{{ end }}}}'
   {{- end }}
   {{- end }}
 spec:
@@ -19,6 +19,9 @@ spec:
     - name: api
       port: {{ .Values.service.apiPort }}
       targetPort: api
+    - name: admin
+      port: {{ .Values.service.adminPort }}
+      targetPort: admin
     - name: ui
       port: {{ .Values.service.uiPort }}
       targetPort: ui

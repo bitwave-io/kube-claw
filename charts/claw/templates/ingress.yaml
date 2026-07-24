@@ -29,18 +29,18 @@ spec:
     requestPath: {{ $hcPath | quote }}
     port: {{ .Values.service.uiPort }}
 ---
-# Health check for the admin-UI backend (the API listener serves /healthz).
+# Health check for the admin-UI backend (the admin listener serves /admin/healthz).
 apiVersion: cloud.google.com/v1
 kind: BackendConfig
 metadata:
-  name: claw-api-bc
+  name: claw-admin-bc
   labels:
     app.kubernetes.io/name: claw-controller
 spec:
   healthCheck:
     type: HTTP
-    requestPath: /healthz
-    port: {{ .Values.service.apiPort }}
+    requestPath: /admin/healthz
+    port: {{ .Values.service.adminPort }}
 ---
 {{- end }}
 # Token-gated public pages only (DESIGN.md §8.3): /ui/secret-intake/* and the
@@ -93,15 +93,23 @@ spec:
                 port:
                   number: {{ .Values.service.uiPort }}
           {{- if .Values.ui.ingress.adminUI }}
-          # Admin dashboard (basic-auth gated by CLAW_ADMIN_PASSWORD). Longest-
-          # prefix routing sends /ui/secret-intake to the UI listener above and
-          # everything else under /ui to the API listener. /v1/* is NOT exposed.
+          # Admin dashboard (OIDC or basic-auth gated). Longest-prefix routing
+          # sends /ui/secret-intake to the UI listener above and everything else
+          # under /ui to the ADMIN listener. /admin/auth/* carries the OIDC
+          # login/callback. Privileged /v1/* is NOT exposed publicly.
           - path: /ui
             pathType: Prefix
             backend:
               service:
                 name: claw-controller
                 port:
-                  number: {{ .Values.service.apiPort }}
+                  number: {{ .Values.service.adminPort }}
+          - path: /admin/auth
+            pathType: Prefix
+            backend:
+              service:
+                name: claw-controller
+                port:
+                  number: {{ .Values.service.adminPort }}
           {{- end }}
 {{- end }}

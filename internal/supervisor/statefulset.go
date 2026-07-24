@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -47,6 +48,7 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 		fmt.Sprintf("--enable-router=%t", enableRouter),
 		fmt.Sprintf("--health-probe-bind-address=:%d", portOr(ports.ProbePort, 8081)),
 		fmt.Sprintf("--api-bind-address=:%d", portOr(ports.APIPort, 8443)),
+		fmt.Sprintf("--admin-bind-address=:%d", portOr(ports.AdminPort, 8444)),
 		fmt.Sprintf("--ui-bind-address=:%d", portOr(ports.UIPort, 8090)),
 		fmt.Sprintf("--ui-base-url=%s", uiBaseURL),
 		fmt.Sprintf("--runner-image=%s", des.RunnerImage),
@@ -73,6 +75,34 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 		// (startup-confirmed) and approval annotations (DESIGN.md §24.2).
 		{Name: "CLAW_CONTROLPLANE_NAME", Value: cp.Name},
 		{Name: "CLAW_CONTROLPLANE_NAMESPACE", Value: cp.Namespace},
+	}
+	if c.AdminAllowInsecure {
+		env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_ALLOW_INSECURE", Value: "true"})
+	}
+	if o := c.OIDC; o != nil {
+		env = append(env,
+			corev1.EnvVar{Name: "CLAW_OIDC_ISSUER", Value: o.Issuer},
+			corev1.EnvVar{Name: "CLAW_OIDC_CLIENT_ID", Value: o.ClientID},
+			corev1.EnvVar{Name: "CLAW_OIDC_REDIRECT_URL", Value: o.RedirectURL},
+			corev1.EnvVar{Name: "CLAW_OIDC_ALLOWED_DOMAINS", Value: strings.Join(o.AllowedDomains, ",")},
+		)
+		if o.ClientSecretName != "" {
+			env = append(env, corev1.EnvVar{Name: "CLAW_OIDC_CLIENT_SECRET", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: o.ClientSecretName},
+					Key:                  "clientSecret",
+				},
+			}})
+		}
+		if o.SessionSecretName != "" {
+			env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_SESSION_KEY", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: o.SessionSecretName},
+					Key:                  "sessionKey",
+					Optional:             ptr.To(true),
+				},
+			}})
+		}
 	}
 	if cp.Spec.Slack.RoutesJSON != "" {
 		env = append(env, corev1.EnvVar{Name: "CLAW_SLACK_ROUTES", Value: cp.Spec.Slack.RoutesJSON})
@@ -148,6 +178,7 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 						Env:             env,
 						Ports: []corev1.ContainerPort{
 							{Name: "api", ContainerPort: portOr(ports.APIPort, 8443)},
+							{Name: "admin", ContainerPort: portOr(ports.AdminPort, 8444)},
 							{Name: "ui", ContainerPort: portOr(ports.UIPort, 8090)},
 							{Name: "metrics", ContainerPort: portOr(ports.MetricsPort, 8080)},
 							{Name: "probe", ContainerPort: portOr(ports.ProbePort, 8081)},
