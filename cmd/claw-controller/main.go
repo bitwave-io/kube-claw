@@ -312,7 +312,7 @@ func main() {
 	// pointed at one out of the box (e.g. a cloud-ops agent needs the gcloud CLI;
 	// the default runner image deliberately has no cloud tooling). Idempotent
 	// upsert — refreshes the image ref to the deployed tag on every boot.
-	if err := seedCloudBaseImages(context.Background(), st, runnerImage, cloudBaseImages); err != nil {
+	if err := seedCloudBaseImages(context.Background(), st, runnerImage, cloudBaseImages, version.Get()); err != nil {
 		log.Error(err, "unable to seed cloud base images")
 		os.Exit(1)
 	}
@@ -458,13 +458,13 @@ var cloudBaseImageDefs = []cloudBaseImage{
 // so they share the deployed registry + tag. The override flag (name=image,...)
 // wins per-name for anyone whose images don't follow that convention. Registration
 // is an idempotent upsert, so a redeploy refreshes the ref to the current tag.
-func seedCloudBaseImages(ctx context.Context, st store.Store, runnerImage, override string) error {
+func seedCloudBaseImages(ctx context.Context, st store.Store, runnerImage, override, version string) error {
 	overrides := parseImageOverrides(override)
 	lg := ctrl.Log.WithName("setup")
 	for _, def := range cloudBaseImageDefs {
 		img := overrides[def.name]
 		if img == "" {
-			img = deriveCloudImage(runnerImage, def.name)
+			img = deriveCloudImage(runnerImage, def.name, version)
 		}
 		if img == "" {
 			lg.Info("skipping cloud base image (could not derive ref)", "name", def.name, "runnerImage", runnerImage)
@@ -483,10 +483,25 @@ func seedCloudBaseImages(ctx context.Context, st store.Store, runnerImage, overr
 // deriveCloudImage turns a runner image ref into the sibling cloud image ref by
 // replacing the "kube-claw-runner" name component, preserving registry and tag.
 // Returns "" if the ref doesn't contain "kube-claw-runner".
-func deriveCloudImage(runnerImage, cloud string) string {
+func deriveCloudImage(runnerImage, cloud, version string) string {
 	const marker = "kube-claw-runner"
 	if !strings.Contains(runnerImage, marker) {
 		return ""
+	}
+	// NEVER transfer a digest across repositories (review Finding #8): a
+	// digest-pinned runner ref (…kube-claw-runner@sha256:X, used for self-applied
+	// updates from the signed manifest) identifies the RUNNER image only — that
+	// digest does not exist in the kube-claw-<cloud> repo, so the derived ref
+	// would be unpullable. When the runner ref is digest-pinned, drop the digest
+	// and re-pin the sibling to the shared release TAG (version), which the cloud
+	// images are published under alongside the runner.
+	repo, _, pinned := strings.Cut(runnerImage, "@")
+	if pinned {
+		name := strings.SplitN(repo, ":", 2)[0] // strip any tag on the repo part
+		if version == "" {
+			return "" // no tag to fall back to → caller logs a skip
+		}
+		return strings.Replace(name, marker, "kube-claw-"+cloud, 1) + ":" + version
 	}
 	return strings.Replace(runnerImage, marker, "kube-claw-"+cloud, 1)
 }
