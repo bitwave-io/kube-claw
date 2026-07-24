@@ -36,7 +36,17 @@ func (s *UIServer) handler() http.Handler {
 }
 
 func (s *UIServer) Start(ctx context.Context) error {
-	srv := &http.Server{Addr: s.Addr, Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second}
+	// This listener is the public secret-intake / artifact surface, so it gets
+	// full timeouts (not just ReadHeaderTimeout) to blunt slowloris and idle
+	// resource exhaustion (review Finding #12).
+	srv := &http.Server{
+		Addr:              s.Addr,
+		Handler:           s.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -70,6 +80,9 @@ func (s *UIServer) form(w http.ResponseWriter, r *http.Request) {
 
 func (s *UIServer) submit(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
+	// Bound the request body before parsing so a huge upload can't exhaust memory
+	// (review Finding #12). A secret value comfortably fits in 1 MiB.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return

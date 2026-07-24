@@ -90,7 +90,13 @@ func buildJob(run store.Run, runnerImage string, env []corev1.EnvVar) *batchv1.J
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: "claw-agent-" + run.AgentName,
-					RestartPolicy:      corev1.RestartPolicyNever,
+					// Disable the default full-privilege SA token automount (review
+					// Finding #12). The pod still gets the explicit, audience-scoped
+					// controller token via the projected volume below; this only
+					// suppresses the ambient kube-apiserver token the agent code
+					// would otherwise find at the default mount path.
+					AutomountServiceAccountToken: ptr(false),
+					RestartPolicy:                corev1.RestartPolicyNever,
 					// Run as the non-root agent user (uid 65532). FSGroup makes the
 					// EmptyDir volumes (incl. the tmpfs secrets dir) group-owned by
 					// that user so the runner can write materialized secrets into
