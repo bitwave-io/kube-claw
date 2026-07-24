@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -69,4 +70,32 @@ func (c *cookieSigner) mac(b string) string {
 	h := hmac.New(sha256.New, c.key)
 	h.Write([]byte(b))
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// newSessionCookie builds a signed-value session cookie (HttpOnly, Lax, and
+// Secure in TLS deployments). Shared by the account and OIDC mechanisms.
+func newSessionCookie(name, value string, ttl time.Duration, secure bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Now().Add(ttl),
+		MaxAge:   int(ttl.Seconds()),
+	}
+}
+
+// expireSessionCookie returns a cookie that clears name.
+func expireSessionCookie(name string, secure bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	}
 }

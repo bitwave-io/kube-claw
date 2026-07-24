@@ -1,7 +1,6 @@
 package apihttp
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/connector"
 )
 
@@ -161,12 +159,9 @@ func TestConnectorLifecycle(t *testing.T) {
 
 func TestConnectorManagementRequiresAdmin(t *testing.T) {
 	s := fullServer(t)
-	// Configure a real basic-auth chain and DON'T allow insecure, so the admin
-	// gate is enforced.
-	ch, err := adminauth.New(context.Background(), adminauth.Config{BasicPassword: "hunter2"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Configure a real admin chain (account + token) and DON'T allow insecure, so
+	// the admin gate is enforced.
+	ch, token := newTestAdminChain()
 	s.Admin = ch
 	s.AdminAllowInsecure = false
 	h := s.handler()
@@ -178,9 +173,8 @@ func TestConnectorManagementRequiresAdmin(t *testing.T) {
 		t.Fatalf("list without admin auth = %d", rr.Code)
 	}
 
-	r := httptest.NewRequest("POST", "/v1/connectors",
-		strings.NewReader(`{"name":"x","callbackUrl":"http://cb","agent":{"name":"gcp-cost"}}`))
-	r.SetBasicAuth("admin", "hunter2")
+	r := withToken(httptest.NewRequest("POST", "/v1/connectors",
+		strings.NewReader(`{"name":"x","callbackUrl":"http://cb","agent":{"name":"gcp-cost"}}`)), token)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, r)
 	if rr.Code != 201 {

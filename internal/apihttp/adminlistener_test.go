@@ -1,13 +1,10 @@
 package apihttp
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 )
 
 // adminRoutes is the privileged surface. Each must be refused without admin
@@ -60,10 +57,7 @@ var adminRoutes = []struct{ method, path string }{
 // that presents none.
 func TestAdminRoutesRejectUnauthenticated(t *testing.T) {
 	s := fullServer(t)
-	ch, err := adminauth.New(context.Background(), adminauth.Config{BasicPassword: "pw"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ch, token := newTestAdminChain()
 	s.Admin = ch
 	s.AdminAllowInsecure = false
 	h := s.adminHandler()
@@ -76,15 +70,14 @@ func TestAdminRoutesRejectUnauthenticated(t *testing.T) {
 		}
 	}
 
-	// With correct basic creds the gate lets the request through to the handler
+	// With a valid API token the gate lets the request through to the handler
 	// (which may then 404/400 on missing data — anything but 401 proves auth
 	// passed). Spot-check a representative route.
 	rr := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/v1/secret-grants", nil)
-	r.SetBasicAuth("admin", "pw")
+	r := withToken(httptest.NewRequest("GET", "/v1/secret-grants", nil), token)
 	h.ServeHTTP(rr, r)
 	if rr.Code == http.StatusUnauthorized {
-		t.Fatalf("valid admin creds still 401 on /v1/secret-grants")
+		t.Fatalf("valid admin token still 401 on /v1/secret-grants")
 	}
 }
 
@@ -133,31 +126,31 @@ func TestListenerIsolation(t *testing.T) {
 	}
 }
 
-// TestAdminBrowserRedirect: with OIDC configured, an unauthenticated browser
-// navigation (Accept: text/html) is redirected to the login endpoint rather than
-// 401'd, while a programmatic client still gets 401.
+// TestAdminBrowserRedirectVsChallenge: the account mechanism is always
+// interactive, so an unauthenticated browser navigation (Accept: text/html) is
+// redirected to the sign-in page, while a programmatic client gets a 401 with a
+// Bearer challenge.
 func TestAdminBrowserRedirectVsChallenge(t *testing.T) {
 	s := fullServer(t)
-	// A basic-only chain has no interactive member, so even a browser gets 401 —
-	// assert that first (no redirect without OIDC).
-	ch, _ := adminauth.New(context.Background(), adminauth.Config{BasicPassword: "pw"})
+	ch, _ := newTestAdminChain()
 	s.Admin = ch
 	s.AdminAllowInsecure = false
 	h := s.adminHandler()
 
-	r := httptest.NewRequest("GET", "/ui", nil)
+	// Browser nav → 302 to the sign-in page.
+	r := httptest.NewRequest("GET", "/v1/settings", nil)
 	r.Header.Set("Accept", "text/html")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, r)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("browser GET /ui with basic-only chain = %d, want 401 (no interactive login)", rr.Code)
+	if rr.Code != http.StatusFound || !strings.HasPrefix(rr.Header().Get("Location"), "/ui/login") {
+		t.Fatalf("browser GET = %d loc=%q, want 302 → /ui/login", rr.Code, rr.Header().Get("Location"))
 	}
 
-	// A non-browser client (no text/html) also gets 401 with a Basic challenge.
+	// Programmatic client (no text/html) → 401 + Bearer challenge.
 	r2 := httptest.NewRequest("GET", "/v1/settings", nil)
 	rr2 := httptest.NewRecorder()
 	h.ServeHTTP(rr2, r2)
-	if rr2.Code != http.StatusUnauthorized || !strings.Contains(rr2.Header().Get("WWW-Authenticate"), "Basic") {
-		t.Fatalf("programmatic GET /v1/settings = %d hdr=%q, want 401 + Basic challenge", rr2.Code, rr2.Header().Get("WWW-Authenticate"))
+	if rr2.Code != http.StatusUnauthorized || !strings.Contains(rr2.Header().Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("programmatic GET = %d hdr=%q, want 401 + Bearer challenge", rr2.Code, rr2.Header().Get("WWW-Authenticate"))
 	}
 }

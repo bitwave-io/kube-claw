@@ -2,10 +2,15 @@ package adminauth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestCookieRoundTrip(t *testing.T) {
@@ -53,66 +58,112 @@ func TestCookieRejectsTamperAndExpiry(t *testing.T) {
 	})
 }
 
-func TestBasicAuthenticator(t *testing.T) {
-	b := &basicAuthenticator{password: "s3cret"}
+// fakeStore is an in-memory AccountStore + TokenStore for adminauth tests.
+type fakeStore struct {
+	users  map[string]Account
+	tokens map[string]TokenInfo // by SHA-256 hex
+}
 
-	req := func(user, pass string, set bool) *http.Request {
-		r := httptest.NewRequest(http.MethodGet, "/ui", nil)
-		if set {
-			r.SetBasicAuth(user, pass)
+func (f *fakeStore) LookupUser(_ context.Context, name string) (Account, bool) {
+	a, ok := f.users[name]
+	return a, ok
+}
+func (f *fakeStore) LookupToken(_ context.Context, hash string) (TokenInfo, bool) {
+	t, ok := f.tokens[hash]
+	return t, ok
+}
+
+func bcryptHash(t *testing.T, pw string) string {
+	t.Helper()
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(h)
+}
+
+func TestAccountLoginFlow(t *testing.T) {
+	fs := &fakeStore{users: map[string]Account{"admin": {Name: "admin", PasswordHash: bcryptHash(t, "s3cretpw")}}}
+	a := newAccountAuthenticator(fs, []byte("0123456789abcdef0123456789abcdef"), false, nil)
+
+	// Bad password → login page (401), no cookie.
+	bad := httptest.NewRequest(http.MethodPost, "/ui/login", strings.NewReader("username=admin&password=wrong"))
+	bad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badRR := httptest.NewRecorder()
+	a.Callback(badRR, bad)
+	if badRR.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login = %d, want 401", badRR.Code)
+	}
+
+	// Good password → 302 + session cookie that authenticates.
+	good := httptest.NewRequest(http.MethodPost, "/ui/login", strings.NewReader("username=admin&password=s3cretpw"))
+	good.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	a.Callback(rr, good)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("good login = %d, want 302", rr.Code)
+	}
+	var session *http.Cookie
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			session = c
 		}
-		return r
+	}
+	if session == nil {
+		t.Fatal("login set no session cookie")
+	}
+	authed := httptest.NewRequest(http.MethodGet, "/ui", nil)
+	authed.AddCookie(session)
+	if id, ok := a.Authenticate(authed); !ok || id.Subject != "admin" || id.Via != "account" {
+		t.Fatalf("session must authenticate: id=%+v ok=%v", id, ok)
 	}
 
-	if _, ok := b.Authenticate(req("admin", "s3cret", true)); !ok {
-		t.Fatal("correct creds must pass")
-	}
-	if _, ok := b.Authenticate(req("admin", "wrong", true)); ok {
-		t.Fatal("wrong password must fail")
-	}
-	if _, ok := b.Authenticate(req("root", "s3cret", true)); ok {
-		t.Fatal("wrong user must fail")
-	}
-	if _, ok := b.Authenticate(req("", "", false)); ok {
-		t.Fatal("missing header must fail")
-	}
-	if id, ok := b.Authenticate(req("admin", "s3cret", true)); ok && id.Via != "basic" {
-		t.Fatalf("identity.Via = %q, want basic", id.Via)
+	// Disabling the account invalidates the live session.
+	fs.users["admin"] = Account{Name: "admin", Disabled: true}
+	if _, ok := a.Authenticate(authed); ok {
+		t.Fatal("disabled account's session must be rejected")
 	}
 }
 
-func TestChainFailClosed(t *testing.T) {
-	// Neither OIDC nor basic configured → empty chain, authorizes nothing.
-	ch, err := New(context.Background(), Config{})
-	if err != nil {
-		t.Fatal(err)
+func TestTokenAuthenticator(t *testing.T) {
+	raw := APITokenPrefix + "abc123"
+	sum := sha256.Sum256([]byte(raw))
+	fs := &fakeStore{tokens: map[string]TokenInfo{hex.EncodeToString(sum[:]): {ID: "t1", UserName: "ci"}}}
+	ta := &tokenAuthenticator{store: fs}
+
+	valid := httptest.NewRequest(http.MethodGet, "/v1/agents", nil)
+	valid.Header.Set("Authorization", "Bearer "+raw)
+	if id, ok := ta.Authenticate(valid); !ok || id.Subject != "ci" || id.Via != "apitoken" {
+		t.Fatalf("valid token must authenticate: id=%+v ok=%v", id, ok)
 	}
-	if ch.Configured() {
-		t.Fatal("empty config must not be Configured (fail closed)")
+
+	// A bearer without the claw_ prefix (e.g. a runner session token) is ignored.
+	notClaw := httptest.NewRequest(http.MethodGet, "/v1/agents", nil)
+	notClaw.Header.Set("Authorization", "Bearer eyJ.some.jwt")
+	if _, ok := ta.Authenticate(notClaw); ok {
+		t.Fatal("non-claw bearer must not authenticate as an admin token")
 	}
+
+	// Unknown token → rejected.
+	unknown := httptest.NewRequest(http.MethodGet, "/v1/agents", nil)
+	unknown.Header.Set("Authorization", "Bearer "+APITokenPrefix+"nope")
+	if _, ok := ta.Authenticate(unknown); ok {
+		t.Fatal("unknown token must be rejected")
+	}
+}
+
+func TestChainOrderAndInteractive(t *testing.T) {
+	fs := &fakeStore{
+		users:  map[string]Account{"admin": {Name: "admin", PasswordHash: bcryptHash(t, "pw12345678")}},
+		tokens: map[string]TokenInfo{},
+	}
+	ch := New(Config{Accounts: fs, Tokens: fs, CookieKey: []byte("0123456789abcdef0123456789abcdef")})
+	if ch.Interactive() == nil {
+		t.Fatal("chain must have an interactive (account) member")
+	}
+	// No credential → not authenticated (fail closed at the request level).
 	if _, ok := ch.Authenticate(httptest.NewRequest(http.MethodGet, "/ui", nil)); ok {
-		t.Fatal("empty chain must authorize nothing")
-	}
-	if ch.Interactive() != nil {
-		t.Fatal("no OIDC → no interactive member")
-	}
-}
-
-func TestChainBasicOnly(t *testing.T) {
-	ch, err := New(context.Background(), Config{BasicPassword: "pw"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ch.Configured() {
-		t.Fatal("basic password must make the chain Configured")
-	}
-	r := httptest.NewRequest(http.MethodGet, "/ui", nil)
-	r.SetBasicAuth("admin", "pw")
-	if _, ok := ch.Authenticate(r); !ok {
-		t.Fatal("basic creds must authenticate through the chain")
-	}
-	if ch.Interactive() != nil {
-		t.Fatal("basic-only chain must have no interactive member")
+		t.Fatal("no credential must not authenticate")
 	}
 }
 

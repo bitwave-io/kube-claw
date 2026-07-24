@@ -28,6 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/accounts"
 	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
 	"github.com/traego/kube-claw/internal/artifacts"
@@ -56,10 +57,12 @@ type Server struct {
 	Notifier  *slackrouter.Notifier // posts replies/approvals to Slack (nil if no bot token)
 	Deliverer *connector.Deliverer  // pushes run events to connector callbacks (nil = default)
 	// Admin gates the administrative surface (the /ui dashboard + privileged /v1
-	// routes served on the admin listener). Built by adminauth.New from OIDC
-	// and/or the legacy CLAW_ADMIN_PASSWORD. When it authorizes nothing
-	// (Configured() == false) the admin surface FAILS CLOSED — see withAdmin.
+	// routes served on the admin listener): OIDC (UI-configured) → account
+	// session → API token. See withAdmin.
 	Admin *adminauth.Chain
+	// Accounts is the admin identity service (local users, API tokens, OIDC
+	// config) backing the sign-in page and the /ui/users management page.
+	Accounts *accounts.Service
 	// AdminAllowInsecure is the dev escape hatch: with no admin credential
 	// configured, allow the admin surface open (local/dev/tests) instead of
 	// failing closed. Sourced from CLAW_ADMIN_ALLOW_INSECURE.
@@ -172,13 +175,23 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	// OIDC login/callback/logout, when an interactive mechanism is configured.
+	// Sign-in page (account mechanism): GET renders the form, POST verifies
+	// credentials and sets the session cookie. Logout clears it.
 	if s.Admin != nil {
 		if it := s.Admin.Interactive(); it != nil {
-			mux.HandleFunc("GET "+it.LoginPath(), it.LoginRedirect)
-			mux.HandleFunc("GET "+it.CallbackPath(), it.Callback)
+			mux.HandleFunc("GET "+it.LoginPath(), it.Callback)  // Callback renders on GET
+			mux.HandleFunc("POST "+it.LoginPath(), it.Callback) // and verifies on POST
 			mux.HandleFunc("POST "+it.LogoutPath(), it.Logout)
 		}
+		// OIDC login/callback/logout, when OIDC is wired for this deployment.
+		if o := s.Admin.OIDC(); o != nil {
+			mux.HandleFunc("GET "+o.LoginPath(), o.LoginRedirect)
+			mux.HandleFunc("GET "+o.CallbackPath(), o.Callback)
+			mux.HandleFunc("POST "+o.LogoutPath(), o.Logout)
+		}
+		// Users + OIDC config management pages.
+		mux.HandleFunc("GET /ui/users", s.usersPage)
+		mux.HandleFunc("POST /ui/users", s.usersSubmit)
 	}
 
 	// Agents.
@@ -326,25 +339,25 @@ func (s *Server) withAdmin(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Fail closed unless explicitly allowed insecure for local/dev.
-		if s.Admin == nil || !s.Admin.Configured() {
-			if s.AdminAllowInsecure {
-				next.ServeHTTP(w, r)
-				return
-			}
-			http.Error(w, "admin surface is not configured (set OIDC or an admin password); refusing to serve", http.StatusServiceUnavailable)
+		// Dev escape hatch: open the admin surface without auth (local/dev/tests).
+		if s.AdminAllowInsecure {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.Admin == nil { // no chain wired → fail closed
+			http.Error(w, "admin surface is not configured; refusing to serve", http.StatusServiceUnavailable)
 			return
 		}
 		id, ok := s.Admin.Authenticate(r)
 		if !ok {
-			// Redirect browser navigations to the interactive login; challenge
-			// programmatic clients (CLI/curl) with Basic.
+			// Redirect browser navigations to the interactive sign-in page;
+			// challenge programmatic clients (CLI/curl) with a Bearer hint.
 			if it := s.Admin.Interactive(); it != nil && isBrowserNav(r) {
 				it.LoginRedirect(w, r)
 				return
 			}
-			w.Header().Set("WWW-Authenticate", `Basic realm="kube-claw admin"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="kube-claw admin"`)
+			http.Error(w, "unauthorized — sign in at /ui/login or present a CLAW_API_TOKEN", http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(adminauth.WithIdentity(r.Context(), id)))
@@ -352,13 +365,17 @@ func (s *Server) withAdmin(next http.Handler) http.Handler {
 }
 
 // isAdminAuthExempt reports whether a path bypasses the admin auth gate: the
-// admin health probe and the interactive login/callback/logout endpoints.
+// admin health probe, the account sign-in page, and the OIDC login/callback/
+// logout endpoints (the means by which one authenticates).
 func isAdminAuthExempt(ch *adminauth.Chain, path string) bool {
 	if path == "/admin/healthz" {
 		return true
 	}
-	if ch != nil {
-		if it := ch.Interactive(); it != nil {
+	if ch == nil {
+		return false
+	}
+	for _, it := range []adminauth.Interactive{ch.Interactive(), ch.OIDC()} {
+		if it != nil {
 			switch path {
 			case it.LoginPath(), it.CallbackPath(), it.LogoutPath():
 				return true

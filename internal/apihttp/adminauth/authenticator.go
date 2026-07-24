@@ -68,12 +68,18 @@ type Interactive interface {
 }
 
 // Chain tries each authenticator in order and returns the first success. An
-// empty Chain authorizes nothing (fail closed). At most one member may be
-// Interactive (the browser-login mechanism).
+// empty Chain authorizes nothing (fail closed). The primary Interactive member
+// is the account sign-in page; oidc (when present) contributes its own
+// login/callback routes as an alternative.
 type Chain struct {
 	members     []Authenticator
 	interactive Interactive
+	oidc        Interactive // OIDC routes (nil when OIDC isn't wired)
 }
+
+// OIDC returns the OIDC interactive routes, or nil when OIDC isn't configured in
+// the deployment. Used by the router to register the callback endpoints.
+func (c *Chain) OIDC() Interactive { return c.oidc }
 
 // Authenticate returns the first member that accepts the request.
 func (c *Chain) Authenticate(r *http.Request) (*Identity, bool) {

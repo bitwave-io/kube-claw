@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/accounts"
 	"github.com/traego/kube-claw/internal/apihttp"
 	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
@@ -223,25 +224,28 @@ func main() {
 		log.Info("self-update coordinator enabled", "controlplane", cpName)
 	}
 
-	// Admin authenticator chain (OIDC and/or legacy CLAW_ADMIN_PASSWORD). Fails
-	// closed when nothing is configured, unless CLAW_ADMIN_ALLOW_INSECURE=true.
-	allowInsecure := os.Getenv("CLAW_ADMIN_ALLOW_INSECURE") == "true"
-	adminChain, err := adminauth.New(context.Background(), adminauth.Config{
-		BasicPassword:      os.Getenv("CLAW_ADMIN_PASSWORD"),
-		OIDCIssuer:         os.Getenv("CLAW_OIDC_ISSUER"),
-		OIDCClientID:       os.Getenv("CLAW_OIDC_CLIENT_ID"),
-		OIDCClientSecret:   os.Getenv("CLAW_OIDC_CLIENT_SECRET"),
-		OIDCRedirectURL:    os.Getenv("CLAW_OIDC_REDIRECT_URL"),
-		OIDCAllowedDomains: splitAndTrim(os.Getenv("CLAW_OIDC_ALLOWED_DOMAINS")),
-		CookieKey:          []byte(os.Getenv("CLAW_ADMIN_SESSION_KEY")),
-		SecureCookies:      os.Getenv("CLAW_ADMIN_INSECURE_COOKIES") != "true",
-	})
-	if err != nil {
-		log.Error(err, "unable to configure admin authentication")
+	// Admin identity service: local accounts, API tokens, and UI-configured OIDC.
+	acctSvc := &accounts.Service{Store: st, Cipher: cipher}
+	// Seed the "admin" account from CLAW_ADMIN_PASSWORD on first boot (install /
+	// upgrade from the old shared-password world). One-time: no-op once any
+	// account exists.
+	if seeded, err := adminauth.SeedAdmin(context.Background(), acctSvc, os.Getenv("CLAW_ADMIN_PASSWORD")); err != nil {
+		log.Error(err, "unable to seed admin account")
 		os.Exit(1)
+	} else if seeded {
+		log.Info("seeded initial admin account (username: admin) from CLAW_ADMIN_PASSWORD")
 	}
-	if !adminChain.Configured() && !allowInsecure {
-		log.Info("WARNING: admin surface has no authentication configured; it will FAIL CLOSED. Set OIDC (CLAW_OIDC_*) or CLAW_ADMIN_PASSWORD, or CLAW_ADMIN_ALLOW_INSECURE=true for local dev.")
+	// Authenticator chain: OIDC (UI-configured) → account session → API token.
+	allowInsecure := os.Getenv("CLAW_ADMIN_ALLOW_INSECURE") == "true"
+	adminChain := adminauth.New(adminauth.Config{
+		Accounts:      acctSvc,
+		Tokens:        acctSvc,
+		OIDC:          acctSvc,
+		CookieKey:     []byte(os.Getenv("CLAW_ADMIN_SESSION_KEY")),
+		SecureCookies: os.Getenv("CLAW_ADMIN_INSECURE_COOKIES") != "true",
+	})
+	if has, _ := acctSvc.HasAnyUser(context.Background()); !has && !allowInsecure {
+		log.Info("WARNING: no admin account exists and CLAW_ADMIN_PASSWORD is unset; the admin surface has no way to sign in. Set CLAW_ADMIN_PASSWORD (seeds 'admin') or CLAW_ADMIN_ALLOW_INSECURE=true for local dev.")
 	}
 
 	// The shared Server holds handlers + services for both listeners.
@@ -260,6 +264,7 @@ func main() {
 		Router:                slackRt,
 		Notifier:              slackNotifier,
 		Admin:                 adminChain,
+		Accounts:              acctSvc,
 		AdminAllowInsecure:    allowInsecure,
 		EnableFakeSlackEvents: os.Getenv("CLAW_ENABLE_FAKE_SLACK") == "true",
 		Upgrades:              upgradeOrNil(upgradeCoord),
@@ -522,17 +527,6 @@ func deriveCloudImage(runnerImage, cloud string) string {
 		return ""
 	}
 	return strings.Replace(runnerImage, marker, "kube-claw-"+cloud, 1)
-}
-
-// splitAndTrim splits a comma-separated list, trimming and dropping empties.
-func splitAndTrim(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // parseImageOverrides parses "gcloud=ref,aws=ref" into a name→image map.

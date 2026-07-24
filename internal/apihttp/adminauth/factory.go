@@ -1,65 +1,44 @@
 package adminauth
 
-import (
-	"context"
-	"fmt"
-)
-
-// Config is the full admin-auth configuration, sourced from env/flags at
-// controller startup.
+// Config wires the authenticator chain to the store + cipher at controller
+// startup. All runtime auth config (accounts, tokens, OIDC settings) lives in the
+// DB — this struct only carries process-level knobs.
 type Config struct {
-	// Basic auth (legacy CLAW_ADMIN_PASSWORD). Empty disables the basic member.
-	BasicPassword string
-
-	// OIDC. All four required fields must be set to enable OIDC.
-	OIDCIssuer         string
-	OIDCClientID       string
-	OIDCClientSecret   string
-	OIDCRedirectURL    string
-	OIDCAllowedDomains []string
+	Accounts AccountStore     // user lookup for the sign-in page
+	Tokens   TokenStore       // API-token lookup for the CLI/CI
+	OIDC     OIDCConfigSource // DB-backed OIDC config (lazy-built authenticator)
 
 	// CookieKey signs admin session cookies. Empty = random per process
-	// (sessions die on restart).
+	// (sessions die on restart, forcing re-login).
 	CookieKey []byte
-
-	// SecureCookies sets the Secure flag on session cookies. Should be true in
-	// any TLS deployment; false is tolerated for local HTTP dev.
+	// SecureCookies sets the Secure flag (true for any TLS deployment).
 	SecureCookies bool
 }
 
-func (c Config) oidcEnabled() bool {
-	return c.OIDCIssuer != "" && c.OIDCClientID != "" && c.OIDCClientSecret != ""
-}
-
-// New builds the authenticator chain. Selection:
-//   - OIDC configured  → OIDC (browser) is added; basic is ALSO added if a
-//     password is set (so the CLI/CI keep working).
-//   - basic only       → basic.
-//   - neither          → empty chain (Configured() == false) → the admin surface
-//     must fail closed.
-//
-// New returns an error only if OIDC is configured but discovery fails — an
-// install that asked for OIDC should not silently fall back to open/basic.
-func New(ctx context.Context, cfg Config) (*Chain, error) {
+// New builds the admin authenticator chain: OIDC (when DB-configured & enabled) →
+// account session cookie → API token. The account mechanism is the interactive
+// member (its HTML sign-in page is the browser login; OIDC is offered as a link
+// on it when enabled). Fails closed when nothing authenticates (an empty chain is
+// impossible here — account + token members are always present — but a request
+// with no cookie/token still gets rejected, which is the desired closed state).
+func New(cfg Config) *Chain {
 	ch := &Chain{}
-	if cfg.oidcEnabled() {
-		o, err := newOIDC(ctx, oidcParams{
-			Issuer:         cfg.OIDCIssuer,
-			ClientID:       cfg.OIDCClientID,
-			ClientSecret:   cfg.OIDCClientSecret,
-			RedirectURL:    cfg.OIDCRedirectURL,
-			AllowedDomains: cfg.OIDCAllowedDomains,
-			CookieKey:      cfg.CookieKey,
-			SecureCookies:  cfg.SecureCookies,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("admin OIDC: %w", err)
-		}
-		ch.members = append(ch.members, o)
-		ch.interactive = o
+
+	var oidc *lazyOIDC
+	if cfg.OIDC != nil {
+		oidc = newLazyOIDC(cfg.OIDC, cfg.CookieKey, cfg.SecureCookies)
+		ch.members = append(ch.members, oidc)
 	}
-	if cfg.BasicPassword != "" {
-		ch.members = append(ch.members, &basicAuthenticator{password: cfg.BasicPassword})
+
+	acct := newAccountAuthenticator(cfg.Accounts, cfg.CookieKey, cfg.SecureCookies,
+		func() bool { return oidc != nil && oidc.enabled() })
+	ch.members = append(ch.members, acct)
+	ch.interactive = acct // the sign-in page is the primary browser login
+
+	if cfg.Tokens != nil {
+		ch.members = append(ch.members, &tokenAuthenticator{store: cfg.Tokens})
 	}
-	return ch, nil
+
+	ch.oidc = oidc // so adminHandler can register the OIDC callback routes
+	return ch
 }

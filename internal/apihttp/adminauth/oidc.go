@@ -104,7 +104,7 @@ func (o *oidcAuthenticator) LoginRedirect(w http.ResponseWriter, r *http.Request
 		Email:   nonce + "|" + verifier,
 		Exp:     time.Now().Add(loginFlowTTL).Unix(),
 	})
-	http.SetCookie(w, o.newCookie(stateCookieName, flow, loginFlowTTL))
+	http.SetCookie(w, newSessionCookie(stateCookieName, flow, loginFlowTTL, o.secureCookies))
 
 	url := o.oauth.AuthCodeURL(state,
 		oidc.Nonce(nonce),
@@ -137,7 +137,7 @@ func (o *oidcAuthenticator) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Clear the flow cookie regardless of outcome.
-	http.SetCookie(w, o.expireCookie(stateCookieName))
+	http.SetCookie(w, expireSessionCookie(stateCookieName, o.secureCookies))
 
 	oauth2Token, err := o.oauth.Exchange(r.Context(), r.URL.Query().Get("code"),
 		oauth2.VerifierOption(verifier))
@@ -178,13 +178,13 @@ func (o *oidcAuthenticator) Callback(w http.ResponseWriter, r *http.Request) {
 		Email:   claims.Email,
 		Exp:     time.Now().Add(sessionTTL).Unix(),
 	})
-	http.SetCookie(w, o.newCookie(sessionCookieName, session, sessionTTL))
+	http.SetCookie(w, newSessionCookie(sessionCookieName, session, sessionTTL, o.secureCookies))
 	http.Redirect(w, r, "/ui", http.StatusFound)
 }
 
 // Logout clears the session cookie.
 func (o *oidcAuthenticator) Logout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, o.expireCookie(sessionCookieName))
+	http.SetCookie(w, expireSessionCookie(sessionCookieName, o.secureCookies))
 	http.Redirect(w, r, "/ui", http.StatusFound)
 }
 
@@ -205,31 +205,6 @@ func (o *oidcAuthenticator) domainAllowed(email string) bool {
 		}
 	}
 	return false
-}
-
-func (o *oidcAuthenticator) newCookie(name, value string, ttl time.Duration) *http.Cookie {
-	return &http.Cookie{
-		Name:     name,
-		Value:    value,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   o.secureCookies,
-		SameSite: http.SameSiteLaxMode,
-		Expires:  time.Now().Add(ttl),
-		MaxAge:   int(ttl.Seconds()),
-	}
-}
-
-func (o *oidcAuthenticator) expireCookie(name string) *http.Cookie {
-	return &http.Cookie{
-		Name:     name,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   o.secureCookies,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	}
 }
 
 func randToken() string {
