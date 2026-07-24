@@ -1412,6 +1412,39 @@ func (s *agentSession) fetchRequested(ctx context.Context, name string) (string,
 // runBash executes one shell command in the writable /workspace, with a timeout
 // and a bounded output. The container's read-only rootfs + dropped caps + tmpfs
 // secrets are the sandbox; this is not a second security boundary.
+// toolCredDenylist are the runner's OWN credentials — never exposed to agent
+// code run via the bash tool (review Finding #4). A prompt injection could
+// otherwise `env` these out, use CLAW_TOKEN to pull decrypted provider keys, or
+// exfiltrate the platform model key / refresh token. Everything else passes
+// through: the agent's MATERIALIZED secrets are delivered as env vars (bootstrap)
+// and cloud CLIs read their own config from the environment, so a blanket
+// allowlist would break legitimate tool use — we deny the known-sensitive set
+// instead.
+var toolCredDenylist = map[string]bool{
+	"ANTHROPIC_API_KEY":     true, // platform model key (not the agent's to use directly)
+	"CLAW_TOKEN":            true, // run session token (can call privileged controller APIs)
+	"CLAW_REFRESH_TOKEN":    true, // mints fresh session tokens
+	"CLAW_TOKEN_EXPIRES_AT": true, // paired with the above; harmless but goes with them
+}
+
+// toolEnv returns the process environment with the runner's own credentials
+// removed, for subprocesses running untrusted agent-directed commands.
+func toolEnv() []string {
+	all := os.Environ()
+	out := make([]string, 0, len(all))
+	for _, kv := range all {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if toolCredDenylist[name] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func runBash(parent context.Context, cmd string) string {
 	if strings.TrimSpace(cmd) == "" {
 		return "(empty command)"
@@ -1420,6 +1453,7 @@ func runBash(parent context.Context, cmd string) string {
 	defer cancel()
 	c := exec.CommandContext(ctx, "bash", "-lc", cmd)
 	c.Dir = "/workspace"
+	c.Env = toolEnv() // strip the runner's own credentials before running agent code
 	out, err := c.CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	// Truncate in the middle, keeping the tail — for a failed cloud CLI command

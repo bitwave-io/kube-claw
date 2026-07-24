@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,7 +86,8 @@ func TestMaterialize_TokenScope(t *testing.T) {
 	}
 	cipher, _ := secrets.NewLocalCipher(filepath.Join(dir, "master.keyset"))
 	secSvc := &secrets.Service{Store: st, Cipher: cipher}
-	if _, err := secSvc.CreateSecret(ctx, "claw-agents", "gcp-billing", "gcp", "", nil); err != nil {
+	sec, err := secSvc.CreateSecret(ctx, "claw-agents", "gcp-billing", "gcp", "", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := secSvc.PutValue(ctx, "claw-agents", "gcp-billing", []byte("KEYDATA"), "test"); err != nil {
@@ -93,6 +95,14 @@ func TestMaterialize_TokenScope(t *testing.T) {
 	}
 	_ = st.Tx(ctx, func(tx store.Tx) error {
 		return tx.CreateRun(store.Run{ID: "run-1", AgentNamespace: "claw-agents", AgentName: "gcp-cost", Phase: "Running"})
+	})
+	// A live grant matching the agent's binding — materialize re-checks this, not
+	// just the token scope (Finding #3). The agent below has empty status digest/
+	// spec-hash and delivery {Path:/p}, so the grant must match those exactly.
+	dHash := secrets.DeliveryHash("/p", "", nil)
+	_ = st.Tx(ctx, func(tx store.Tx) error {
+		return tx.CreateGrant(store.Grant{ID: "grant-1", AgentNamespace: "claw-agents", AgentName: "gcp-cost",
+			SecretID: sec.ID, ImageDigest: "", AgentSpecHash: "", DeliveryHash: dHash, ApprovedBy: "alex"})
 	})
 
 	scheme := runtime.NewScheme()
@@ -109,13 +119,27 @@ func TestMaterialize_TokenScope(t *testing.T) {
 
 	tok, _ := signer.Issue("run-1", []string{"gcp-billing"}, time.Minute)
 
-	// Correct run + scoped token → 200.
+	// Correct run + scoped token + live grant → 200.
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/runs/run-1/materialize", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("materialize own run = %d, want 200 (%s)", rr.Code, rr.Body.String())
+	}
+
+	// Finding #3: revoke the grant, keep the SAME still-valid token → materialize
+	// now returns NO secrets (revocation takes effect without touching the token).
+	_ = st.Tx(ctx, func(tx store.Tx) error { return tx.RevokeGrant("grant-1", "rotated") })
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/runs/run-1/materialize", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("materialize after revoke = %d, want 200 with empty payload", rr.Code)
+	}
+	if strings.Contains(rr.Body.String(), "KEYDATA") || strings.Contains(rr.Body.String(), "gcp-billing") {
+		t.Fatalf("revoked grant still materialized the secret: %s", rr.Body.String())
 	}
 
 	// Same token against a DIFFERENT run id → 401.
