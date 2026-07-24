@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -127,6 +128,70 @@ func TestReapRunning(t *testing.T) {
 	eng := &Engine{Store: st, K8s: k8s}
 	eng.reapRunning(ctx)
 	assertPhase(t, st, "run-1", "Failed")
+}
+
+// TestReapMissingJob: a Running run whose Job is gone (TTL-deleted) is failed
+// only after the grace window, not while output might still be arriving (#10).
+func TestReapMissingJob(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "claw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	must(t, st.Migrate(ctx))
+	// CreateRun persists CreatedAt (not StartedAt); runningTooLong falls back to
+	// CreatedAt, so seed that as the age reference.
+	must(t, st.Tx(ctx, func(tx store.Tx) error {
+		if err := tx.CreateRun(store.Run{ID: "fresh", AgentNamespace: "claw-agents", AgentName: "a", Phase: "Running", CreatedAt: "2026-07-24T12:00:00Z"}); err != nil {
+			return err
+		}
+		return tx.CreateRun(store.Run{ID: "stale", AgentNamespace: "claw-agents", AgentName: "a", Phase: "Running", CreatedAt: "2026-07-24T12:00:00Z"})
+	}))
+
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	k8s := fake.NewClientBuilder().WithScheme(scheme).Build() // no Jobs exist
+
+	// "fresh": 5m after start (< 15m grace) → stays Running.
+	fresh := &Engine{Store: st, K8s: k8s, now: func() time.Time { return mustTime("2026-07-24T12:05:00Z") }}
+	fresh.reapRunning(ctx)
+	assertPhase(t, st, "fresh", "Running")
+
+	// "stale": 30m after start (> 15m grace) → Failed.
+	stale := &Engine{Store: st, K8s: k8s, now: func() time.Time { return mustTime("2026-07-24T12:30:00Z") }}
+	stale.reapRunning(ctx)
+	assertPhase(t, st, "stale", "Failed")
+}
+
+// TestBlockedTimeout: a run stuck Blocked past the timeout is failed (#10).
+func TestBlockedTimeout(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "claw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	must(t, st.Migrate(ctx))
+	must(t, st.Tx(ctx, func(tx store.Tx) error {
+		return tx.CreateRun(store.Run{ID: "blk", AgentNamespace: "claw-agents", AgentName: "a", Phase: "Blocked", CreatedAt: "2026-07-24T00:00:00Z"})
+	}))
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	k8s := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	eng := &Engine{Store: st, K8s: k8s, BlockedTimeout: time.Hour,
+		now: func() time.Time { return mustTime("2026-07-24T02:00:00Z") }} // 2h later > 1h timeout
+	must(t, eng.tick(ctx))
+	assertPhase(t, st, "blk", "Failed")
+}
+
+func mustTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		panic(err)
+	}
+	return t
 }
 
 // TestEngineEdgeCases covers: a required secret that doesn't exist yet (Blocked,
