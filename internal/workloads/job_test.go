@@ -39,8 +39,10 @@ func TestBuildRunJob(t *testing.T) {
 	if env["CLAW_IDLE_TIMEOUT"] != "10m" || env["CLAW_SESSION_ID"] != "1782140687.401159" {
 		t.Errorf("idle/session env = %q / %q", env["CLAW_IDLE_TIMEOUT"], env["CLAW_SESSION_ID"])
 	}
-	if job.Labels["claw.run/session"] != "1782140687-401159" {
-		t.Errorf("session label = %q, want 1782140687-401159", job.Labels["claw.run/session"])
+	// The label is the derived (hashed) form; the RAW id stays in CLAW_SESSION_ID
+	// (checked above). Assert against SessionLabel so create + engine lookup agree.
+	if got, want := job.Labels["claw.run/session"], SessionLabel("1782140687.401159"); got != want {
+		t.Errorf("session label = %q, want %q", got, want)
 	}
 	var hasKey bool
 	for _, e := range pod.Containers[0].Env {

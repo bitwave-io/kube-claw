@@ -243,10 +243,30 @@ func (s *Server) materialize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Re-check the LIVE grants, not just the token's cached scope. A token stays
+	// valid for its full TTL, but a grant revoked mid-flight must stop working on
+	// the next materialize — otherwise revocation is ineffective for up to the
+	// token lifetime (review Finding #3). This is lifetime-neutral: we do NOT
+	// shorten the token or invalidate it (that reintroduces the warm-session
+	// 401-deaf failure mode), we just intersect the token scope with the grants
+	// that are still valid right now.
+	live, err := s.grantedSecretNames(r.Context(), run)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "check grants")
+		return
+	}
+	granted := make(map[string]bool, len(live))
+	for _, n := range live {
+		granted[n] = true
+	}
+
 	out := []materializeSecret{}
 	for _, sref := range agent.Spec.Secrets {
 		if !claims.Allows(sref.Name) {
 			continue // token not scoped to this secret
+		}
+		if !granted[sref.Name] {
+			continue // grant revoked/no-longer-valid since the token was issued
 		}
 		val, err := s.Secrets.GetValue(r.Context(), agent.Namespace, sref.Name)
 		if err != nil {

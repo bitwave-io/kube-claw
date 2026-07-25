@@ -13,6 +13,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,6 +36,24 @@ type Engine struct {
 	Interval        time.Duration
 	Notifier        *slackrouter.Notifier // posts approval requests to Slack (nil if no bot token)
 	AnthropicSecret string                // K8s secret (key "api-key") injected into run pods for the agent loop
+	// MissingJobGrace is how long a Running run may have a missing Job before it's
+	// treated as Failed. A Job is deleted by its TTL shortly after it finishes, so
+	// a brief absence is normal (output may still be arriving); a prolonged one
+	// means the controller was down across the TTL and the terminal outcome was
+	// lost. 0 = default (15m).
+	MissingJobGrace time.Duration
+	// BlockedTimeout is how long a run may stay Blocked (awaiting secret approval)
+	// before it's failed. 0 = default (24h).
+	BlockedTimeout time.Duration
+	// now is overridable in tests; nil = time.Now.
+	now func() time.Time
+}
+
+func (e *Engine) clock() time.Time {
+	if e.now != nil {
+		return e.now()
+	}
+	return time.Now()
 }
 
 func (e *Engine) NeedLeaderElection() bool { return true }
@@ -73,7 +92,19 @@ func (e *Engine) tick(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	blockedTimeout := e.BlockedTimeout
+	if blockedTimeout <= 0 {
+		blockedTimeout = 24 * time.Hour
+	}
+	lg := logf.Log.WithName("runengine")
 	for _, run := range todo {
+		// Fail a run that has waited too long for approval instead of leaving it
+		// Blocked forever (review Finding #10). Pending uses the same launch path
+		// and shouldn't linger, so bound it too.
+		if e.runningTooLong(run, blockedTimeout) {
+			e.failRun(ctx, run.ID, "timed out waiting in "+run.Phase, lg)
+			continue
+		}
 		e.evaluate(ctx, run)
 	}
 	e.reapRunning(ctx)
@@ -91,24 +122,57 @@ func (e *Engine) reapRunning(ctx context.Context) {
 	}); err != nil {
 		return
 	}
+	grace := e.MissingJobGrace
+	if grace <= 0 {
+		grace = 15 * time.Minute
+	}
 	lg := logf.Log.WithName("runengine")
 	for _, run := range running {
 		var job batchv1.Job
 		err := e.K8s.Get(ctx, types.NamespacedName{Namespace: run.AgentNamespace, Name: workloads.RunJobName(run)}, &job)
-		if apierrors.IsNotFound(err) || err != nil {
-			continue // job gone (TTL) or transient — leave; output may still arrive
+		if apierrors.IsNotFound(err) {
+			// A Job is TTL-deleted shortly after finishing, so a brief absence is
+			// normal (output may still be arriving). But if the run has been
+			// Running past the grace window with no Job, the terminal outcome was
+			// lost (e.g. the controller was down across the Job's TTL) — fail it so
+			// it doesn't hang Running forever (review Finding #10).
+			if e.runningTooLong(run, grace) {
+				e.failRun(ctx, run.ID, "job missing past grace period", lg)
+			}
+			continue
+		}
+		if err != nil {
+			continue // transient API error — try again next tick
 		}
 		if job.Status.Failed > 0 && job.Status.Active == 0 {
-			_ = e.Store.Tx(ctx, func(tx store.Tx) error {
-				if err := tx.MarkRunFailed(run.ID); err != nil {
-					return err
-				}
-				return tx.AppendAudit(store.AuditEvent{Type: "agentrun.failed", RunID: run.ID, Actor: "runengine",
-					Detail: map[string]any{"reason": "job failed"}})
-			})
-			lg.Info("run marked failed (job failed)", "run", run.ID)
+			e.failRun(ctx, run.ID, "job failed", lg)
 		}
 	}
+}
+
+// runningTooLong reports whether a run has been Running (StartedAt, else
+// CreatedAt) longer than d.
+func (e *Engine) runningTooLong(run store.Run, d time.Duration) bool {
+	ref := run.StartedAt
+	if ref == "" {
+		ref = run.CreatedAt
+	}
+	t, err := time.Parse(time.RFC3339Nano, ref)
+	if err != nil {
+		return false // unparseable timestamp → don't fail on a guess
+	}
+	return e.clock().Sub(t) > d
+}
+
+func (e *Engine) failRun(ctx context.Context, id, reason string, lg logr.Logger) {
+	_ = e.Store.Tx(ctx, func(tx store.Tx) error {
+		if err := tx.MarkRunFailed(id); err != nil {
+			return err
+		}
+		return tx.AppendAudit(store.AuditEvent{Type: "agentrun.failed", RunID: id, Actor: "runengine",
+			Detail: map[string]any{"reason": reason}})
+	})
+	lg.Info("run marked failed", "run", id, "reason", reason)
 }
 
 // evaluate gates a run on its agent's secret grants, then launches or blocks it.

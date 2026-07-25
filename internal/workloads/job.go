@@ -7,6 +7,8 @@
 package workloads
 
 import (
+	"crypto/sha256"
+	"encoding/base32"
 	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -88,7 +90,13 @@ func buildJob(run store.Run, runnerImage string, env []corev1.EnvVar) *batchv1.J
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: "claw-agent-" + run.AgentName,
-					RestartPolicy:      corev1.RestartPolicyNever,
+					// Disable the default full-privilege SA token automount (review
+					// Finding #12). The pod still gets the explicit, audience-scoped
+					// controller token via the projected volume below; this only
+					// suppresses the ambient kube-apiserver token the agent code
+					// would otherwise find at the default mount path.
+					AutomountServiceAccountToken: ptr(false),
+					RestartPolicy:                corev1.RestartPolicyNever,
 					// Run as the non-root agent user (uid 65532). FSGroup makes the
 					// EmptyDir volumes (incl. the tmpfs secrets dir) group-owned by
 					// that user so the runner can write materialized secrets into
@@ -158,12 +166,17 @@ func buildJob(run store.Run, runnerImage string, env []corev1.EnvVar) *batchv1.J
 
 func ptr[T any](v T) *T { return &v }
 
-// SessionLabel makes a Slack thread ts a valid k8s label value (dots → dashes,
-// capped at 63 chars). The engine and the Job builder must agree on this.
+// SessionLabel turns an arbitrary session id into a valid, collision-resistant
+// k8s label value. A raw id can contain characters invalid in a label (connector
+// session keys are "connectorID:sessionID" — the colon is illegal) and can
+// exceed 63 chars, where naive truncation would collide two distinct sessions
+// sharing a long prefix. So the label is a fixed-length base32(SHA-256) digest,
+// prefixed "s-" so it always begins with an alphanumeric and reads as a claw
+// session label. Deterministic: the Job builder and the engine's lookup both go
+// through here, so they always agree (review Finding #7). The raw id stays in the
+// DB/env; only this derived form is a label.
 func SessionLabel(sessionID string) string {
-	s := strings.ReplaceAll(sessionID, ".", "-")
-	if len(s) > 63 {
-		s = s[:63]
-	}
-	return s
+	sum := sha256.Sum256([]byte(sessionID))
+	// 26 base32 chars ≈ 130 bits — well under the 63-char cap, no truncation.
+	return "s-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:16]))
 }
