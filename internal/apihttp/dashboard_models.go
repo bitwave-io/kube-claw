@@ -16,25 +16,57 @@ func (s *Server) modelsPage(w http.ResponseWriter, r *http.Request) {
 		store.Model
 		HasKey bool
 	}
-	type provRow struct {
-		store.Provider
-		HasKey bool
-	}
 	var models []modelRow
 	if list, err := s.Models.List(r.Context()); err == nil {
 		for _, m := range list {
 			models = append(models, modelRow{Model: m, HasKey: len(m.APIKeyCiphertext) > 0})
 		}
 	}
-	var providers []provRow
+	// The three known providers are always shown as fixed rows (singletons keyed
+	// by kind), whether or not they've been set up yet. Merge any stored provider
+	// state onto the canonical list so a row shows "set / last synced" once a key
+	// is added.
+	type knownProv struct {
+		Kind    string // canonical name + kind, e.g. "openai"
+		Label   string // display name
+		KeyHint string // where to get a key
+	}
+	known := []knownProv{
+		{"openai", "OpenAI", "platform.openai.com/api-keys"},
+		{"anthropic", "Anthropic", "console.anthropic.com/settings/keys"},
+		{"gemini", "Gemini", "aistudio.google.com/apikey"},
+	}
+	stored := map[string]store.Provider{}
 	if list, err := s.Models.ListProviders(r.Context()); err == nil {
 		for _, p := range list {
-			providers = append(providers, provRow{Provider: p, HasKey: len(p.APIKeyCiphertext) > 0})
+			stored[p.Name] = p
 		}
+	}
+	type provRowV struct {
+		knownProv
+		Configured    bool
+		HasKey        bool
+		BaseURL       string
+		LastSyncedAt  string
+		LastSyncError string
+		Enabled       bool
+	}
+	var providers []provRowV
+	for _, k := range known {
+		row := provRowV{knownProv: k}
+		if p, ok := stored[k.Kind]; ok {
+			row.Configured = true
+			row.HasKey = len(p.APIKeyCiphertext) > 0
+			row.BaseURL = p.BaseURL
+			row.LastSyncedAt = p.LastSyncedAt
+			row.LastSyncError = p.LastSyncError
+			row.Enabled = p.Enabled
+		}
+		providers = append(providers, row)
 	}
 	data := struct {
 		Models    []modelRow
-		Providers []provRow
+		Providers []provRowV
 	}{models, providers}
 	body := `<p class=mut>The models agents can run on. The <b>default</b> serves every conversation
 unless a thread switches ("use gpt5 for this") via the agent's <code>switch_model</code> tool —
@@ -43,38 +75,35 @@ catalog automatically (refreshed periodically); disable the individual models yo
 Add a model by hand for local/self-hosted endpoints.</p>
 
 <h2>Providers</h2>
-<p class=mut>A hosted API whose model list is pulled on a schedule. Keys are AEAD-encrypted and
-write-only. <code>openai</code> and <code>gemini</code> models run over the OpenAI-compatible wire
-format; set a base URL only for a gateway or self-hosted proxy.</p>
-<table><tr><th>Name</th><th>Kind</th><th>Endpoint</th><th>Key</th><th>Prefix</th><th>Last synced</th><th>Status</th><th></th></tr>
+<p class=mut>Connect a provider by pasting its API key — kube-claw pulls its model catalog
+automatically (refreshed periodically) and encrypts the key at rest. Keys are write-only;
+they're never shown again.</p>
+<table><tr><th>Provider</th><th>Key</th><th>Last synced</th><th>Status</th><th></th></tr>
 {{range .D.Providers}}<tr>
-<td><code>{{.Name}}</code>{{if not .Enabled}} <span class=mut>(disabled)</span>{{end}}</td>
-<td>{{.Kind}}</td>
-<td class=mut>{{if .BaseURL}}{{.BaseURL}}{{else}}provider default{{end}}</td>
-<td class=mut>{{if .HasKey}}set{{else}}—{{end}}</td>
-<td class=mut>{{if .ModelPrefix}}{{.ModelPrefix}}{{else}}—{{end}}</td>
+<td><b>{{.Label}}</b>{{if and .Configured (not .Enabled)}} <span class=mut>(disabled)</span>{{end}}{{if .BaseURL}}<br><span class=mut style="font-size:.85em">{{.BaseURL}}</span>{{end}}</td>
+<td class=mut>{{if .HasKey}}<span class=pill Succeeded>set</span>{{else}}—{{end}}</td>
 <td class=mut>{{if .LastSyncedAt}}{{.LastSyncedAt}}{{else}}never{{end}}</td>
-<td class=mut>{{if .LastSyncError}}<span style="color:#c5221f">{{.LastSyncError}}</span>{{else}}ok{{end}}</td>
-<td style="display:flex;gap:.4rem">
+<td class=mut>{{if .LastSyncError}}<span style="color:#c5221f">{{.LastSyncError}}</span>{{else if .Configured}}ok{{else}}not set up{{end}}</td>
+<td style="display:flex;gap:.4rem;align-items:flex-start">
+{{if .Configured}}
 <form method=post action=/ui/models style=margin:0>
-<input type=hidden name=action value=provider-sync><input type=hidden name=name value="{{.Name}}">
+<input type=hidden name=action value=provider-sync><input type=hidden name=name value="{{.Kind}}">
 <button>Refresh now</button></form>
-<form method=post action=/ui/models style=margin:0 onsubmit="return confirm('Delete provider {{.Name}} and all its models?')">
-<input type=hidden name=action value=provider-delete><input type=hidden name=name value="{{.Name}}">
-<button style="background:#c5221f;border-color:#c5221f">Delete</button></form>
-</td>
-</tr>{{else}}<tr><td colspan=8 class=mut>No providers registered.</td></tr>{{end}}</table>
-<h3>Add or update a provider</h3>
-<form method=post action=/ui/models>
+<form method=post action=/ui/models style=margin:0 onsubmit="return confirm('Remove the {{.Label}} key and all its models?')">
+<input type=hidden name=action value=provider-delete><input type=hidden name=name value="{{.Kind}}">
+<button style="background:#c5221f;border-color:#c5221f">Remove</button></form>
+{{end}}
+<details style=margin:0><summary style="cursor:pointer;display:inline-block;padding:.3rem .6rem;border:1px solid #ccc;border-radius:4px">{{if .Configured}}Update key{{else}}Set up{{end}}</summary>
+<form method=post action=/ui/models style="margin:.5rem 0;padding:.6rem;border:1px solid #eee;border-radius:4px">
 <input type=hidden name=action value=provider-upsert>
-<label>Name <input name=name placeholder="openai-prod" required> <span class=mut>a handle for this connection — no spaces</span></label><br>
-<label>Kind <select name=kind><option value=openai>openai</option><option value=anthropic>anthropic</option><option value=gemini>gemini</option></select></label><br>
-<label>Base URL <input name=baseUrl placeholder="blank = provider default"> <span class=mut>only for a gateway / self-hosted proxy</span></label><br>
-<label>API key <input name=apiKey type=password placeholder="write-only"> <span class=mut>blank keeps the existing key</span></label><br>
-<label>Model prefix <input name=modelPrefix placeholder="optional, e.g. oai-"> <span class=mut>prepended to discovered handles to avoid clashes</span></label><br>
-<label><input type=checkbox name=enabled value=1 checked> enabled (sync this provider)</label><br>
-<button type=submit>Save provider</button>
-</form>
+<input type=hidden name=name value="{{.Kind}}"><input type=hidden name=kind value="{{.Kind}}">
+<input type=hidden name=enabled value=1>
+<label>API key <input name=apiKey type=password placeholder="paste key" required autocomplete=off> <span class=mut>get one at {{.KeyHint}}</span></label><br>
+<label>Gateway URL <input name=baseUrl placeholder="blank = {{.Label}} default" value="{{.BaseURL}}"> <span class=mut>only for a self-hosted proxy / gateway</span></label><br>
+<button type=submit>{{if .Configured}}Update{{else}}Connect{{end}} {{.Label}}</button>
+</form></details>
+</td>
+</tr>{{end}}</table>
 
 <h2>Models</h2>
 <table><tr><th>Name</th><th>Enabled</th><th>Source</th><th>Provider</th><th>Model id</th><th>Endpoint</th><th>Key</th><th>Max out</th><th>Notes</th><th></th></tr>
@@ -146,6 +175,13 @@ func (s *Server) modelsSubmit(w http.ResponseWriter, r *http.Request) {
 		if err := s.Models.UpsertProvider(r.Context(), p, r.FormValue("apiKey")); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		// Pull the catalog immediately so models appear right after connecting a
+		// key (instead of waiting for the periodic sync). A sync failure (e.g. a
+		// bad key) is surfaced on the provider row via LastSyncError, so don't
+		// fail the whole request on it.
+		if p.Enabled {
+			_ = s.Models.SyncProvider(r.Context(), p.Name)
 		}
 	case "provider-delete":
 		if err := s.Models.DeleteProvider(r.Context(), r.FormValue("name")); err != nil {

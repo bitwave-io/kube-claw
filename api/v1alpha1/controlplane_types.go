@@ -178,6 +178,13 @@ type ControllerConfig struct {
 	// +optional
 	AdminSecretName string `json:"adminSecretName,omitempty"`
 
+	// AdminAllowInsecure runs the admin surface open when no admin account exists
+	// (local/dev only). OIDC SSO is configured at RUNTIME from the admin UI, not
+	// here. Without this flag and with no seeded admin, the admin surface fails
+	// closed.
+	// +optional
+	AdminAllowInsecure bool `json:"adminAllowInsecure,omitempty"`
+
 	// RestrictAgentEgress opts into the deny-east/west agent NetworkPolicy.
 	// +optional
 	RestrictAgentEgress bool `json:"restrictAgentEgress,omitempty"`
@@ -234,6 +241,11 @@ type PortsConfig struct {
 	// +kubebuilder:default=8443
 	// +optional
 	APIPort int32 `json:"apiPort,omitempty"`
+	// AdminPort serves the /ui dashboard and privileged /v1 routes on a separate
+	// listener that agent pods cannot reach (NetworkPolicy).
+	// +kubebuilder:default=8444
+	// +optional
+	AdminPort int32 `json:"adminPort,omitempty"`
 	// +kubebuilder:default=8080
 	// +optional
 	MetricsPort int32 `json:"metricsPort,omitempty"`

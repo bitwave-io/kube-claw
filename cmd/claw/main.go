@@ -29,11 +29,60 @@ func newRootCmd() *cobra.Command {
 	root := &cobra.Command{Use: "claw", Short: "kube-claw control-plane CLI", SilenceUsage: true, SilenceErrors: true}
 	def := os.Getenv("CLAW_CONTROLLER_URL")
 	if def == "" {
-		def = "http://localhost:8443"
+		// The CLI drives admin routes, which live on the admin listener (:8444).
+		// Port-forward the controller's "admin" service port to reach it.
+		def = "http://localhost:8444"
 	}
-	root.PersistentFlags().StringVar(&controllerURL, "controller-url", def, "controller API base URL")
-	root.AddCommand(newSecretCmd(), newRunCmd(), newRunsCmd(), newAgentsCmd(), newBaseImageCmd(), newPromptCmd(), newScheduleCmd(), newSettingsCmd(), newUpgradeCmd())
+	root.PersistentFlags().StringVar(&controllerURL, "controller-url", def, "controller admin API base URL")
+	root.AddCommand(newSecretCmd(), newRunCmd(), newRunsCmd(), newAgentsCmd(), newBaseImageCmd(), newPromptCmd(), newScheduleCmd(), newSettingsCmd(), newUpgradeCmd(), newUsersCmd(), newTokensCmd())
 	return root
+}
+
+func newUsersCmd() *cobra.Command {
+	c := &cobra.Command{Use: "users", Short: "Manage admin accounts"}
+	c.AddCommand(
+		&cobra.Command{Use: "list", Short: "List accounts",
+			RunE: func(_ *cobra.Command, _ []string) error { return apiPrint(http.MethodGet, "/v1/users") }},
+		&cobra.Command{Use: "add NAME PASSWORD", Short: "Create an account", Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, a []string) error {
+				return apiJSON(http.MethodPost, "/v1/users", map[string]string{"name": a[0], "password": a[1]}, nil)
+			}},
+		&cobra.Command{Use: "rm NAME", Short: "Delete an account", Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, a []string) error {
+				return apiJSON(http.MethodDelete, "/v1/users/"+a[0], nil, nil)
+			}},
+		&cobra.Command{Use: "passwd NAME PASSWORD", Short: "Reset an account's password", Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, a []string) error {
+				return apiJSON(http.MethodPost, "/v1/users/"+a[0]+"/password", map[string]string{"password": a[1]}, nil)
+			}},
+	)
+	return c
+}
+
+func newTokensCmd() *cobra.Command {
+	c := &cobra.Command{Use: "tokens", Short: "Manage per-account API tokens (CLAW_API_TOKEN)"}
+	c.AddCommand(
+		&cobra.Command{Use: "list USER", Short: "List a user's tokens", Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, a []string) error { return apiPrint(http.MethodGet, "/v1/users/"+a[0]+"/tokens") }},
+		&cobra.Command{Use: "create USER [LABEL]", Short: "Mint a token (printed once)", Args: cobra.RangeArgs(1, 2),
+			RunE: func(_ *cobra.Command, a []string) error {
+				label := ""
+				if len(a) > 1 {
+					label = a[1]
+				}
+				var out struct{ Token string }
+				if err := apiJSON(http.MethodPost, "/v1/users/"+a[0]+"/tokens", map[string]string{"label": label}, &out); err != nil {
+					return err
+				}
+				fmt.Println(out.Token) // shown once — set as CLAW_API_TOKEN
+				return nil
+			}},
+		&cobra.Command{Use: "revoke TOKEN_ID", Short: "Revoke a token", Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, a []string) error {
+				return apiJSON(http.MethodDelete, "/v1/tokens/"+a[0], nil, nil)
+			}},
+	)
+	return c
 }
 
 func newUpgradeCmd() *cobra.Command {
@@ -325,11 +374,13 @@ func newPromptCmd() *cobra.Command {
 
 func httpClient() *http.Client { return &http.Client{Timeout: 15 * time.Second} }
 
-// addAuth attaches the admin basic-auth credential (CLAW_ADMIN_PASSWORD) when
-// set, so admin-gated endpoints (settings, connectors) work from the CLI.
+// addAuth attaches the admin API token (CLAW_API_TOKEN) as a Bearer credential.
+// Mint one from the /ui Users page after signing in as the seeded admin account.
+// (The old CLAW_ADMIN_PASSWORD basic-auth path was removed with the move to
+// per-account tokens.)
 func addAuth(req *http.Request) {
-	if pw := os.Getenv("CLAW_ADMIN_PASSWORD"); pw != "" {
-		req.SetBasicAuth("admin", pw)
+	if tok := os.Getenv("CLAW_API_TOKEN"); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 }
 

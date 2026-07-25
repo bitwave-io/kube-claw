@@ -28,7 +28,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/accounts"
 	"github.com/traego/kube-claw/internal/apihttp"
+	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
 	"github.com/traego/kube-claw/internal/artifacts"
 	"github.com/traego/kube-claw/internal/controller"
@@ -56,12 +58,13 @@ func init() {
 }
 
 func main() {
-	var dataDir, probeAddr, apiAddr, uiAddr, uiBaseURL, runnerImage, selfURL, anthropicSecret, defaultAgent, logFormat, cloudBaseImages string
+	var dataDir, probeAddr, apiAddr, adminAddr, uiAddr, uiBaseURL, runnerImage, selfURL, anthropicSecret, defaultAgent, logFormat, cloudBaseImages string
 	var enableRouter bool
 	var artifactTTL, artifactMaxTTL time.Duration
 	flag.StringVar(&dataDir, "data-dir", "/var/lib/claw", "directory for the SQLite store")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe bind address")
-	flag.StringVar(&apiAddr, "api-bind-address", ":8443", "HTTP API bind address")
+	flag.StringVar(&apiAddr, "api-bind-address", ":8443", "agent-facing HTTP API bind address (runner callbacks; reachable by agent pods)")
+	flag.StringVar(&adminAddr, "admin-bind-address", ":8444", "admin HTTP bind address (/ui + privileged /v1; NOT reachable by agent pods)")
 	flag.StringVar(&uiAddr, "ui-bind-address", ":8090", "secret-intake UI bind address (separate listener)")
 	flag.StringVar(&uiBaseURL, "ui-base-url", "http://localhost:8090", "public base URL of the intake UI (for returned links)")
 	flag.StringVar(&runnerImage, "runner-image", "kube-claw-runner:dev", "image used for agent run Jobs")
@@ -221,8 +224,32 @@ func main() {
 		log.Info("self-update coordinator enabled", "controlplane", cpName)
 	}
 
-	// HTTP API (uncached reader so /v1/agents works without waiting on caches).
-	if err := mgr.Add(&apihttp.Server{
+	// Admin identity service: local accounts, API tokens, and UI-configured OIDC.
+	acctSvc := &accounts.Service{Store: st, Cipher: cipher}
+	// Seed the "admin" account from CLAW_ADMIN_PASSWORD on first boot (install /
+	// upgrade from the old shared-password world). One-time: no-op once any
+	// account exists.
+	if seeded, err := adminauth.SeedAdmin(context.Background(), acctSvc, os.Getenv("CLAW_ADMIN_PASSWORD")); err != nil {
+		log.Error(err, "unable to seed admin account")
+		os.Exit(1)
+	} else if seeded {
+		log.Info("seeded initial admin account (username: admin) from CLAW_ADMIN_PASSWORD")
+	}
+	// Authenticator chain: OIDC (UI-configured) → account session → API token.
+	allowInsecure := os.Getenv("CLAW_ADMIN_ALLOW_INSECURE") == "true"
+	adminChain := adminauth.New(adminauth.Config{
+		Accounts:      acctSvc,
+		Tokens:        acctSvc,
+		OIDC:          acctSvc,
+		CookieKey:     []byte(os.Getenv("CLAW_ADMIN_SESSION_KEY")),
+		SecureCookies: os.Getenv("CLAW_ADMIN_INSECURE_COOKIES") != "true",
+	})
+	if has, _ := acctSvc.HasAnyUser(context.Background()); !has && !allowInsecure {
+		log.Info("WARNING: no admin account exists and CLAW_ADMIN_PASSWORD is unset; the admin surface has no way to sign in. Set CLAW_ADMIN_PASSWORD (seeds 'admin') or CLAW_ADMIN_ALLOW_INSECURE=true for local dev.")
+	}
+
+	// The shared Server holds handlers + services for both listeners.
+	apiSrv := &apihttp.Server{
 		Addr:                  apiAddr,
 		Store:                 st,
 		Reader:                mgr.GetAPIReader(),
@@ -236,11 +263,22 @@ func main() {
 		Models:                modelSvc,
 		Router:                slackRt,
 		Notifier:              slackNotifier,
-		AdminPassword:         os.Getenv("CLAW_ADMIN_PASSWORD"),
+		Admin:                 adminChain,
+		Accounts:              acctSvc,
+		AdminAllowInsecure:    allowInsecure,
 		EnableFakeSlackEvents: os.Getenv("CLAW_ENABLE_FAKE_SLACK") == "true",
 		Upgrades:              upgradeOrNil(upgradeCoord),
-	}); err != nil {
+	}
+	// Agent-facing listener (runner callbacks; uncached reader so /v1/agents works
+	// without waiting on caches).
+	if err := mgr.Add(apiSrv); err != nil {
 		log.Error(err, "unable to add HTTP API server")
+		os.Exit(1)
+	}
+	// Admin listener — same handlers/services, separate port, gated by adminChain
+	// and isolated from agent pods by NetworkPolicy.
+	if err := mgr.Add(&apihttp.AdminServer{Addr: adminAddr, Server: apiSrv}); err != nil {
+		log.Error(err, "unable to add admin HTTP server")
 		os.Exit(1)
 	}
 

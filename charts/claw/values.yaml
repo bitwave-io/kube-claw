@@ -85,10 +85,15 @@ controller:
   # NOTE: the runner image is no longer set here — it is derived from
   # image.runnerRepository + version (or the digest-pinned manifest ref on a
   # self-applied update) so controller and runner move in lockstep (§24.5).
-  # Admin dashboard (/ui) basic-auth password is read from this Secret (key
-  # "password", user "admin"). Absent secret/key => the admin UI is unauthenticated.
-  # scripts/install.sh creates it; create out-of-band otherwise.
+  # The claw-admin Secret seeds the initial "admin" account: key "password" is the
+  # admin sign-in password (consumed once on first boot to create the account).
+  # Optional key "sessionKey" gives stable admin-session cookies across restarts.
+  # Additional accounts, API tokens, and OIDC SSO are managed at RUNTIME from the
+  # admin UI (/ui/users). With no seeded admin, the surface FAILS CLOSED unless
+  # adminAllowInsecure=true. scripts/install.sh creates the Secret.
   adminSecretName: claw-admin
+  # Run the admin surface open when no admin account exists (local/dev only).
+  adminAllowInsecure: false
   # In-cluster URL run pods use to reach the controller API.
   selfURL: http://claw-controller.claw-system.svc:8443
   # Public base URL of the secret-intake UI (used in returned links). Override to
@@ -119,6 +124,9 @@ controller:
 
 service:
   apiPort: 8443
+  # Admin surface (/ui dashboard + privileged /v1). Served on a separate listener
+  # that agent pods cannot reach (see networkpolicy.yaml).
+  adminPort: 8444
   metricsPort: 8080
   probePort: 8081
   uiPort: 8090

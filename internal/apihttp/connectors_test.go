@@ -159,7 +159,11 @@ func TestConnectorLifecycle(t *testing.T) {
 
 func TestConnectorManagementRequiresAdmin(t *testing.T) {
 	s := fullServer(t)
-	s.AdminPassword = "hunter2"
+	// Configure a real admin chain (account + token) and DON'T allow insecure, so
+	// the admin gate is enforced.
+	ch, token := newTestAdminChain()
+	s.Admin = ch
+	s.AdminAllowInsecure = false
 	h := s.handler()
 
 	if rr := do(t, h, "POST", "/v1/connectors", `{"name":"x","callbackUrl":"http://cb","agent":{"name":"gcp-cost"}}`); rr.Code != 401 {
@@ -169,9 +173,8 @@ func TestConnectorManagementRequiresAdmin(t *testing.T) {
 		t.Fatalf("list without admin auth = %d", rr.Code)
 	}
 
-	r := httptest.NewRequest("POST", "/v1/connectors",
-		strings.NewReader(`{"name":"x","callbackUrl":"http://cb","agent":{"name":"gcp-cost"}}`))
-	r.SetBasicAuth("admin", "hunter2")
+	r := withToken(httptest.NewRequest("POST", "/v1/connectors",
+		strings.NewReader(`{"name":"x","callbackUrl":"http://cb","agent":{"name":"gcp-cost"}}`)), token)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, r)
 	if rr.Code != 201 {

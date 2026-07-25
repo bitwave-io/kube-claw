@@ -40,6 +40,28 @@ jobs:
           helm template claw ./charts/claw > /dev/null
           helm template claw ./charts/claw --set slack.enabled=true \
             --set updates.mode=manual --set version=9.9.9 > /dev/null
+          # OIDC values must render into the ControlPlane CR.
+          helm template claw ./charts/claw \
+            --set controller.oidc.issuer=https://issuer.example \
+            --set controller.oidc.clientID=cid \
+            --set controller.oidc.clientSecretName=claw-oidc > /dev/null
+      - name: admin-listener isolation (NetworkPolicy)
+        run: |
+          # The admin port's ingress rule must NOT allow the claw-agents namespace
+          # (Finding #1: agent pods must not reach admin routes at L3). Isolate the
+          # single "- from: ... port: 8444" ingress block and assert no
+          # claw-agents namespaceSelector appears in it. Comments are stripped so
+          # the explanatory "EXCLUDES claw-agents" comment cannot false-positive.
+          block="$(helm template claw ./charts/claw \
+            | awk '/kind: NetworkPolicy/,/^---/' \
+            | sed 's/#.*//' \
+            | awk '/- from:/{buf=""} {buf=buf"\n"$0} /port: 8444/{print buf; exit}')"
+          if printf '%s' "$block" | grep -q 'name: claw-agents'; then
+            echo "FAIL: admin port 8444 ingress rule allows claw-agents"
+            printf '%s\n' "$block"
+            exit 1
+          fi
+          echo "OK: admin port 8444 excludes claw-agents"
 
   e2e-selfupdate:
     # The full self-update lifecycle on a throwaway k3d cluster. Runs after the

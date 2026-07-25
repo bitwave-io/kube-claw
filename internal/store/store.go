@@ -248,6 +248,40 @@ type Tx interface {
 	// timestamp and the last error ("" clears a prior error).
 	SetProviderSyncState(name, syncedAt, syncErr string) error
 
+	// --- admin local accounts + API tokens + OIDC config ---
+
+	// UpsertUser creates or replaces a local admin account. PasswordHash must be
+	// a bcrypt hash.
+	UpsertUser(u User) error
+	// GetUser returns an account by name, or ErrNotFound.
+	GetUser(name string) (User, error)
+	// ListUsers returns all accounts, by name.
+	ListUsers() ([]User, error)
+	// SetUserPassword updates the bcrypt hash for an account.
+	SetUserPassword(name, pwHash string) error
+	// SetUserDisabled toggles an account's disabled flag.
+	SetUserDisabled(name string, disabled bool) error
+	// DeleteUser removes an account and its API tokens.
+	DeleteUser(name string) error
+
+	// CreateAPIToken stores a new token (hash only).
+	CreateAPIToken(t APIToken) error
+	// GetAPITokenByHash returns a non-revoked token by its SHA-256 hash, or
+	// ErrNotFound.
+	GetAPITokenByHash(tokenHash string) (APIToken, error)
+	// ListAPITokens returns a user's tokens (newest first).
+	ListAPITokens(userName string) ([]APIToken, error)
+	// TouchAPIToken records a token's last-used timestamp.
+	TouchAPIToken(id, at string) error
+	// RevokeAPIToken marks a token revoked.
+	RevokeAPIToken(id string) error
+
+	// GetOIDCConfig returns the single OIDC config row, or ErrNotFound.
+	GetOIDCConfig() (OIDCConfig, error)
+	// SetOIDCConfig upserts the single OIDC config row. An empty
+	// ClientSecretCipher KEEPS the stored secret (UI never round-trips it).
+	SetOIDCConfig(c OIDCConfig) error
+
 	// --- schedules (cron-triggered agent invocations) ---
 
 	// SetSchedule creates or replaces a schedule.
@@ -494,6 +528,39 @@ type Model struct {
 
 // ModelProviders are the accepted Model.Provider values (the runner wire format).
 var ModelProviders = []string{"anthropic", "openai"}
+
+// User is a local admin account (sign-in page credential).
+type User struct {
+	Name         string `json:"name"`
+	PasswordHash string `json:"-"` // bcrypt; never serialized
+	Disabled     bool   `json:"disabled"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
+}
+
+// APIToken is a per-account bearer credential for the CLI/CI. TokenHash is the
+// SHA-256 hex of the presented token; the raw token is shown once at creation.
+type APIToken struct {
+	ID         string `json:"id"`
+	UserName   string `json:"userName"`
+	TokenHash  string `json:"-"` // never serialized
+	Label      string `json:"label,omitempty"`
+	CreatedAt  string `json:"createdAt"`
+	LastUsedAt string `json:"lastUsedAt,omitempty"`
+	RevokedAt  string `json:"revokedAt,omitempty"`
+}
+
+// OIDCConfig is the admin-surface SSO configuration (single row). The client
+// secret is stored AEAD-encrypted; ClientSecretCipher is never serialized.
+type OIDCConfig struct {
+	Issuer             string   `json:"issuer"`
+	ClientID           string   `json:"clientID"`
+	ClientSecretCipher []byte   `json:"-"`
+	RedirectURL        string   `json:"redirectURL,omitempty"`
+	AllowedDomains     []string `json:"allowedDomains,omitempty"`
+	Enabled            bool     `json:"enabled"`
+	UpdatedAt          string   `json:"updatedAt"`
+}
 
 // Provider is a hosted LLM API registered once (kind + key + optional base URL)
 // whose model catalog is pulled periodically to seed the models registry, so an

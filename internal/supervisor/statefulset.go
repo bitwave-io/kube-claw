@@ -47,6 +47,7 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 		fmt.Sprintf("--enable-router=%t", enableRouter),
 		fmt.Sprintf("--health-probe-bind-address=:%d", portOr(ports.ProbePort, 8081)),
 		fmt.Sprintf("--api-bind-address=:%d", portOr(ports.APIPort, 8443)),
+		fmt.Sprintf("--admin-bind-address=:%d", portOr(ports.AdminPort, 8444)),
 		fmt.Sprintf("--ui-bind-address=:%d", portOr(ports.UIPort, 8090)),
 		fmt.Sprintf("--ui-base-url=%s", uiBaseURL),
 		fmt.Sprintf("--runner-image=%s", des.RunnerImage),
@@ -74,6 +75,19 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 		{Name: "CLAW_CONTROLPLANE_NAME", Value: cp.Name},
 		{Name: "CLAW_CONTROLPLANE_NAMESPACE", Value: cp.Namespace},
 	}
+	if c.AdminAllowInsecure {
+		env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_ALLOW_INSECURE", Value: "true"})
+	}
+	// Admin session-cookie signing key (optional): a stable key keeps sign-in
+	// sessions alive across controller restarts. Absent = random per process.
+	// OIDC itself is configured at runtime from the admin UI (stored in the DB).
+	env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_SESSION_KEY", ValueFrom: &corev1.EnvVarSource{
+		SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "claw-admin"},
+			Key:                  "sessionKey",
+			Optional:             ptr.To(true),
+		},
+	}})
 	if cp.Spec.Slack.RoutesJSON != "" {
 		env = append(env, corev1.EnvVar{Name: "CLAW_SLACK_ROUTES", Value: cp.Spec.Slack.RoutesJSON})
 	}
@@ -148,6 +162,7 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 						Env:             env,
 						Ports: []corev1.ContainerPort{
 							{Name: "api", ContainerPort: portOr(ports.APIPort, 8443)},
+							{Name: "admin", ContainerPort: portOr(ports.AdminPort, 8444)},
 							{Name: "ui", ContainerPort: portOr(ports.UIPort, 8090)},
 							{Name: "metrics", ContainerPort: portOr(ports.MetricsPort, 8080)},
 							{Name: "probe", ContainerPort: portOr(ports.ProbePort, 8081)},

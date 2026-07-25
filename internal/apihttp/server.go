@@ -14,7 +14,6 @@ package apihttp
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +28,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/accounts"
+	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
 	"github.com/traego/kube-claw/internal/artifacts"
 	"github.com/traego/kube-claw/internal/connector"
@@ -55,10 +56,17 @@ type Server struct {
 	Router    *slackrouter.Router   // connector routing (nil if no routes configured)
 	Notifier  *slackrouter.Notifier // posts replies/approvals to Slack (nil if no bot token)
 	Deliverer *connector.Deliverer  // pushes run events to connector callbacks (nil = default)
-	// AdminPassword gates the admin dashboard (/ui/*) with HTTP basic auth
-	// (user "admin"). Empty = no auth (local/dev). The secret-intake UI runs on a
-	// separate listener and is never gated here (it's one-time-token protected).
-	AdminPassword string
+	// Admin gates the administrative surface (the /ui dashboard + privileged /v1
+	// routes served on the admin listener): OIDC (UI-configured) → account
+	// session → API token. See withAdmin.
+	Admin *adminauth.Chain
+	// Accounts is the admin identity service (local users, API tokens, OIDC
+	// config) backing the sign-in page and the /ui/users management page.
+	Accounts *accounts.Service
+	// AdminAllowInsecure is the dev escape hatch: with no admin credential
+	// configured, allow the admin surface open (local/dev/tests) instead of
+	// failing closed. Sourced from CLAW_ADMIN_ALLOW_INSECURE.
+	AdminAllowInsecure bool
 	// EnableFakeSlackEvents registers the test-only POST /v1/connectors/slack/events
 	// endpoint. Off in prod so callers can't simulate Slack-triggered runs.
 	EnableFakeSlackEvents bool
@@ -69,11 +77,17 @@ type Server struct {
 // NeedLeaderElection lets the API run on every replica (false = not gated).
 func (s *Server) NeedLeaderElection() bool { return false }
 
-// Start runs the HTTP server until ctx is cancelled (manager.Runnable).
+// Start runs the AGENT-facing HTTP listener until ctx is cancelled. Admin routes
+// live on a separate listener (see AdminServer) that agent pods cannot reach.
 func (s *Server) Start(ctx context.Context) error {
+	return serveHTTP(ctx, s.Addr, "apihttp", s.agentHandler())
+}
+
+// serveHTTP runs an http.Server with graceful shutdown on ctx cancel.
+func serveHTTP(ctx context.Context, addr, name string, h http.Handler) error {
 	srv := &http.Server{
-		Addr:              s.Addr,
-		Handler:           s.handler(),
+		Addr:              addr,
+		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -82,62 +96,139 @@ func (s *Server) Start(ctx context.Context) error {
 		defer cancel()
 		_ = srv.Shutdown(shCtx)
 	}()
-	logf.Log.WithName("apihttp").Info("serving HTTP API", "addr", s.Addr)
+	logf.Log.WithName(name).Info("serving HTTP", "addr", addr)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
 }
 
-func (s *Server) handler() http.Handler {
+// AdminServer is the controller-runtime Runnable for the ADMIN listener: the
+// /ui dashboard and privileged /v1 routes, gated by the authenticator chain and
+// isolated from agent pods at the network layer (NetworkPolicy). It reuses the
+// Server's handlers and services via an embedded pointer.
+type AdminServer struct {
+	Addr string
+	*Server
+}
+
+// NeedLeaderElection lets the admin API run on every replica.
+func (a *AdminServer) NeedLeaderElection() bool { return false }
+
+// Start runs the admin listener until ctx is cancelled.
+func (a *AdminServer) Start(ctx context.Context) error {
+	return serveHTTP(ctx, a.Addr, "apihttp-admin", a.adminHandler())
+}
+
+// agentHandler builds the AGENT-facing listener: routes agent pods legitimately
+// call, each with its own auth (run-session token, connector API key, or SA
+// attestation on /login). These are reachable from the claw-agents namespace by
+// NetworkPolicy. No privileged/admin route is registered here — that is the
+// listener-isolation guarantee, checked by TestListenerIsolation.
+func (s *Server) agentHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("GET /v1/agents", s.listAgents)
-	mux.HandleFunc("POST /v1/agents", s.createAgent)
-	mux.HandleFunc("POST /v1/runs", s.createRun)
-	mux.HandleFunc("GET /v1/runs", s.listRuns)
-	mux.HandleFunc("GET /v1/runs/{id}", s.getRun)
+	// Token exchange (SA attestation).
+	mux.HandleFunc("POST /v1/login", s.login)
+	mux.HandleFunc("POST /v1/token/refresh", s.refreshToken)
+	// Runner callbacks + agent self-service (run-session token gated in-handler).
 	mux.HandleFunc("POST /v1/runs/{id}/outputs", s.postOutput)
 	mux.HandleFunc("POST /v1/runs/{id}/artifacts", s.publishArtifact)
 	mux.HandleFunc("GET /v1/runs/{id}/artifacts", s.listArtifacts)
 	mux.HandleFunc("POST /v1/runs/{id}/register-secret", s.agentRegisterSecret)
 	mux.HandleFunc("POST /v1/runs/{id}/announce-channel", s.agentSetAnnounceChannel)
 	mux.HandleFunc("POST /v1/runs/{id}/progress", s.postProgress)
-	mux.HandleFunc("POST /v1/secrets", s.createSecret)
-	mux.HandleFunc("GET /v1/secrets/{name}/metadata", s.secretMetadata)
-	mux.HandleFunc("PUT /v1/secrets/{name}/versions", s.putSecretVersion)
-	mux.HandleFunc("GET /v1/secret-requests", s.listRequests)
-	mux.HandleFunc("POST /v1/secret-requests/{id}/approve", s.approveRequest)
-	mux.HandleFunc("POST /v1/secret-requests/{id}/deny", s.denyRequest)
-	mux.HandleFunc("GET /v1/secret-grants", s.listGrants)
-	mux.HandleFunc("POST /v1/secret-grants/{id}/revoke", s.revokeGrant)
-	mux.HandleFunc("POST /v1/login", s.login)
-	mux.HandleFunc("POST /v1/token/refresh", s.refreshToken)
 	mux.HandleFunc("POST /v1/runs/{id}/materialize", s.materialize)
-	mux.HandleFunc("POST /v1/base-images", s.createBaseImage)
-	mux.HandleFunc("GET /v1/base-images", s.listBaseImages)
-	mux.HandleFunc("GET /ui/base-images", s.baseImagesPage)
-	mux.HandleFunc("POST /ui/base-images", s.baseImagesSubmit)
-	// Fake Slack event endpoint — simulates a Slack-triggered run without the
-	// Slack transport. Test-only; off unless explicitly enabled (CLAW_ENABLE_FAKE_SLACK).
-	if s.EnableFakeSlackEvents {
-		mux.HandleFunc("POST /v1/connectors/slack/events", s.slackEvent)
-	}
-	// Connector plane: management is admin-gated (adminOK), ingest is
-	// API-key-gated — the one /v1 surface meant for public exposure.
-	mux.HandleFunc("POST /v1/connectors", s.createConnector)
-	mux.HandleFunc("GET /v1/connectors", s.listConnectors)
-	mux.HandleFunc("DELETE /v1/connectors/{id}", s.deleteConnector)
-	mux.HandleFunc("POST /v1/connectors/{id}/rotate-key", s.rotateConnectorKey)
-	mux.HandleFunc("POST /v1/connectors/{id}/messages", s.connectorIngest)
-	mux.HandleFunc("GET /v1/sessions/{id}/history", s.sessionHistory)
 	mux.HandleFunc("GET /v1/runs/{id}/available-secrets", s.availableSecrets)
 	mux.HandleFunc("POST /v1/runs/{id}/request-secret", s.requestSecret)
 	mux.HandleFunc("GET /v1/runs/{id}/requested-secret", s.requestedSecret)
 	mux.HandleFunc("POST /v1/runs/{id}/request-schedule", s.requestSchedule)
 	mux.HandleFunc("GET /v1/runs/{id}/schedules", s.runSchedules)
+	mux.HandleFunc("GET /v1/runs/{id}/model", s.runModel)
+	mux.HandleFunc("POST /v1/runs/{id}/model", s.switchRunModel)
+	// Session (warm-pod) routes.
+	mux.HandleFunc("GET /v1/sessions/{id}/history", s.sessionHistory)
+	mux.HandleFunc("POST /v1/sessions/{id}/claim-next", s.claimNextTurn)
+	mux.HandleFunc("POST /v1/sessions/{id}/sleep", s.sessionSleep)
+	// Agent reads its own prompt (authSession gated in-handler).
+	mux.HandleFunc("GET /v1/prompts/{ns}/{name}", s.getPrompt)
+	// Connector ingest — API-key gated; the one /v1 surface meant for public
+	// exposure. Connector MANAGEMENT lives on the admin listener.
+	mux.HandleFunc("POST /v1/connectors/{id}/messages", s.connectorIngest)
+	// Fake Slack event endpoint — test-only; off unless explicitly enabled.
+	if s.EnableFakeSlackEvents {
+		mux.HandleFunc("POST /v1/connectors/slack/events", s.slackEvent)
+	}
+	return mux
+}
+
+// adminHandler builds the ADMIN listener: the /ui dashboard and every privileged
+// /v1 route, wrapped in the authenticator chain (withAdmin). This listener must
+// NOT be reachable from agent pods (NetworkPolicy) — the auth chain is the L7
+// gate, network isolation the L3 backstop.
+func (s *Server) adminHandler() http.Handler {
+	mux := http.NewServeMux()
+	// Admin listener has its own health endpoint so its probe never touches a
+	// gated route.
+	mux.HandleFunc("GET /admin/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	// Sign-in page (account mechanism): GET renders the form, POST verifies
+	// credentials and sets the session cookie. Logout clears it.
+	if s.Admin != nil {
+		if it := s.Admin.Interactive(); it != nil {
+			mux.HandleFunc("GET "+it.LoginPath(), it.Callback)  // Callback renders on GET
+			mux.HandleFunc("POST "+it.LoginPath(), it.Callback) // and verifies on POST
+			mux.HandleFunc("POST "+it.LogoutPath(), it.Logout)
+		}
+		// OIDC login/callback/logout, when OIDC is wired for this deployment.
+		if o := s.Admin.OIDC(); o != nil {
+			mux.HandleFunc("GET "+o.LoginPath(), o.LoginRedirect)
+			mux.HandleFunc("GET "+o.CallbackPath(), o.Callback)
+			mux.HandleFunc("POST "+o.LogoutPath(), o.Logout)
+		}
+		// Users + OIDC config management pages.
+		mux.HandleFunc("GET /ui/users", s.usersPage)
+		mux.HandleFunc("POST /ui/users", s.usersSubmit)
+	}
+	// Account + token JSON API (the `claw users` / `claw tokens` CLI).
+	mux.HandleFunc("GET /v1/users", s.apiListUsers)
+	mux.HandleFunc("POST /v1/users", s.apiCreateUser)
+	mux.HandleFunc("DELETE /v1/users/{name}", s.apiDeleteUser)
+	mux.HandleFunc("POST /v1/users/{name}/password", s.apiSetPassword)
+	mux.HandleFunc("GET /v1/users/{name}/tokens", s.apiListTokens)
+	mux.HandleFunc("POST /v1/users/{name}/tokens", s.apiCreateToken)
+	mux.HandleFunc("DELETE /v1/tokens/{id}", s.apiRevokeToken)
+
+	// Agents.
+	mux.HandleFunc("GET /v1/agents", s.listAgents)
+	mux.HandleFunc("POST /v1/agents", s.createAgent)
+	// Runs (operator/CLI visibility — agents use the /runs/{id}/* sub-paths on
+	// the agent listener, not these).
+	mux.HandleFunc("POST /v1/runs", s.createRun)
+	mux.HandleFunc("GET /v1/runs", s.listRuns)
+	mux.HandleFunc("GET /v1/runs/{id}", s.getRun)
+	// Secrets.
+	mux.HandleFunc("POST /v1/secrets", s.createSecret)
+	mux.HandleFunc("GET /v1/secrets/{name}/metadata", s.secretMetadata)
+	mux.HandleFunc("PUT /v1/secrets/{name}/versions", s.putSecretVersion)
+	// Secret requests + grants (the break-glass approval surface — Finding #1).
+	mux.HandleFunc("GET /v1/secret-requests", s.listRequests)
+	mux.HandleFunc("POST /v1/secret-requests/{id}/approve", s.approveRequest)
+	mux.HandleFunc("POST /v1/secret-requests/{id}/deny", s.denyRequest)
+	mux.HandleFunc("GET /v1/secret-grants", s.listGrants)
+	mux.HandleFunc("POST /v1/secret-grants/{id}/revoke", s.revokeGrant)
+	// Base images.
+	mux.HandleFunc("POST /v1/base-images", s.createBaseImage)
+	mux.HandleFunc("GET /v1/base-images", s.listBaseImages)
+	// Connector management.
+	mux.HandleFunc("POST /v1/connectors", s.createConnector)
+	mux.HandleFunc("GET /v1/connectors", s.listConnectors)
+	mux.HandleFunc("DELETE /v1/connectors/{id}", s.deleteConnector)
+	mux.HandleFunc("POST /v1/connectors/{id}/rotate-key", s.rotateConnectorKey)
+	// Models + providers.
 	mux.HandleFunc("GET /v1/models", s.listModels)
 	mux.HandleFunc("POST /v1/models", s.upsertModel)
 	mux.HandleFunc("DELETE /v1/models/{name}", s.deleteModel)
@@ -147,24 +238,27 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /v1/providers", s.upsertProvider)
 	mux.HandleFunc("DELETE /v1/providers/{name}", s.deleteProvider)
 	mux.HandleFunc("POST /v1/providers/{name}/sync", s.syncProvider)
-	mux.HandleFunc("GET /v1/runs/{id}/model", s.runModel)
-	mux.HandleFunc("POST /v1/runs/{id}/model", s.switchRunModel)
-	mux.HandleFunc("POST /v1/sessions/{id}/claim-next", s.claimNextTurn)
-	mux.HandleFunc("POST /v1/sessions/{id}/sleep", s.sessionSleep)
+	// Prompts collection.
 	mux.HandleFunc("GET /v1/prompts", s.listPrompts)
 	mux.HandleFunc("PUT /v1/prompts", s.setPrompt)
-	mux.HandleFunc("GET /v1/prompts/{ns}/{name}", s.getPrompt)
-	mux.HandleFunc("GET /ui/prompts", s.promptsPage)
-	mux.HandleFunc("POST /ui/prompts", s.promptsSubmit)
+	// Version + upgrade (CLI).
 	mux.HandleFunc("GET /v1/version", s.getVersion)
 	mux.HandleFunc("GET /v1/upgrade/status", s.upgradeStatus)
 	mux.HandleFunc("POST /v1/upgrade/approve", s.upgradeApprove)
 	mux.HandleFunc("POST /v1/upgrade/check", s.upgradeCheck)
+	// Settings.
 	mux.HandleFunc("GET /v1/settings", s.listSettings)
 	mux.HandleFunc("PUT /v1/settings/{key}", s.setSetting)
+	// Schedules management.
 	mux.HandleFunc("GET /v1/schedules", s.listSchedules)
 	mux.HandleFunc("POST /v1/schedules", s.createSchedule)
 	mux.HandleFunc("DELETE /v1/schedules/{id}", s.deleteScheduleAPI)
+
+	// /ui dashboard pages.
+	mux.HandleFunc("GET /ui/base-images", s.baseImagesPage)
+	mux.HandleFunc("POST /ui/base-images", s.baseImagesSubmit)
+	mux.HandleFunc("GET /ui/prompts", s.promptsPage)
+	mux.HandleFunc("POST /ui/prompts", s.promptsSubmit)
 	mux.HandleFunc("GET /ui/schedules", s.schedulesPage)
 	mux.HandleFunc("POST /ui/schedules/create", s.uiCreateSchedule)
 	mux.HandleFunc("POST /ui/schedules/enable", s.uiEnableSchedule)
@@ -191,7 +285,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /ui/settings/check-upgrades", s.uiCheckUpgrades)
 	mux.HandleFunc("GET /ui/models", s.modelsPage)
 	mux.HandleFunc("POST /ui/models", s.modelsSubmit)
-	return s.withAdminAuth(mux)
+	return s.withAdmin(mux)
 }
 
 // authRunInSession verifies the caller's run session token and that runID is the
@@ -240,21 +334,72 @@ func (s *Server) authSession(r *http.Request, sessionID string) bool {
 	return ok
 }
 
-// withAdminAuth gates every /ui/* admin route with HTTP basic auth when an admin
-// password is configured. /v1/*, /healthz, etc. are unaffected; the secret-intake
-// UI is a separate listener and never reaches this handler.
-func (s *Server) withAdminAuth(next http.Handler) http.Handler {
+// withAdmin gates the admin listener with the authenticator chain. It FAILS
+// CLOSED: when no authenticator is configured (and the dev escape hatch is off)
+// every admin request is refused. Authenticated requests carry their Identity in
+// the context for handlers/audit.
+//
+// The OIDC login/callback/logout routes and /admin/healthz are exempt (they are
+// the mechanism by which one authenticates, or an unauthenticated probe).
+func (s *Server) withAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.AdminPassword != "" && strings.HasPrefix(r.URL.Path, "/ui") {
-			u, p, ok := r.BasicAuth()
-			if !ok || u != "admin" || subtle.ConstantTimeCompare([]byte(p), []byte(s.AdminPassword)) != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="kube-claw admin"`)
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if isAdminAuthExempt(s.Admin, r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Dev escape hatch: open the admin surface without auth (local/dev/tests).
+		if s.AdminAllowInsecure {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.Admin == nil { // no chain wired → fail closed
+			http.Error(w, "admin surface is not configured; refusing to serve", http.StatusServiceUnavailable)
+			return
+		}
+		id, ok := s.Admin.Authenticate(r)
+		if !ok {
+			// Redirect browser navigations to the interactive sign-in page;
+			// challenge programmatic clients (CLI/curl) with a Bearer hint.
+			if it := s.Admin.Interactive(); it != nil && isBrowserNav(r) {
+				it.LoginRedirect(w, r)
 				return
 			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="kube-claw admin"`)
+			http.Error(w, "unauthorized — sign in at /ui/login or present a CLAW_API_TOKEN", http.StatusUnauthorized)
+			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(adminauth.WithIdentity(r.Context(), id)))
 	})
+}
+
+// isAdminAuthExempt reports whether a path bypasses the admin auth gate: the
+// admin health probe, the account sign-in page, and the OIDC login/callback/
+// logout endpoints (the means by which one authenticates).
+func isAdminAuthExempt(ch *adminauth.Chain, path string) bool {
+	if path == "/admin/healthz" {
+		return true
+	}
+	if ch == nil {
+		return false
+	}
+	for _, it := range []adminauth.Interactive{ch.Interactive(), ch.OIDC()} {
+		if it != nil {
+			switch path {
+			case it.LoginPath(), it.CallbackPath(), it.LogoutPath():
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBrowserNav heuristically detects a top-level browser navigation (so we
+// redirect to the IdP) vs a programmatic client (which gets a 401 challenge).
+func isBrowserNav(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
 }
 
 type agentView struct {

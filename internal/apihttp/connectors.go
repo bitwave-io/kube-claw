@@ -2,7 +2,6 @@ package apihttp
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/connector"
 	"github.com/traego/kube-claw/internal/store"
 )
@@ -23,15 +23,19 @@ import (
 // endpoint authenticates with the connector's own API key, so it is safe to
 // expose on the public URL.
 
-// adminOK authorizes connector-management calls with the same basic-auth
-// credential as /ui (user "admin"). No admin password configured (local/dev)
-// = open, matching the rest of the /v1 surface.
+// adminOK is defense-in-depth for admin handlers. Every admin route is served on
+// the admin listener behind the withAdmin middleware, which authenticates the
+// request and attaches an Identity to the context (or fails closed). adminOK
+// confirms that gate ran: a request that reached the handler with an Identity is
+// authorized. The dev escape hatch (AdminAllowInsecure) forwards unauthenticated
+// requests, so honor it here too. Belt-and-suspenders against a route being
+// mistakenly registered off the admin listener.
 func (s *Server) adminOK(r *http.Request) bool {
-	if s.AdminPassword == "" {
+	if s.AdminAllowInsecure {
 		return true
 	}
-	u, p, ok := r.BasicAuth()
-	return ok && u == "admin" && subtle.ConstantTimeCompare([]byte(p), []byte(s.AdminPassword)) == 1
+	_, ok := adminauth.IdentityFrom(r.Context())
+	return ok
 }
 
 type createConnectorReq struct {

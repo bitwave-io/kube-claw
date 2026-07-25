@@ -279,6 +279,39 @@ var migrations = []string{
 		updated_at       TEXT NOT NULL
 	);`,
 
+	// Admin local accounts: username/password (bcrypt) for the sign-in page.
+	`CREATE TABLE IF NOT EXISTS users (
+		name       TEXT PRIMARY KEY,
+		pw_hash    TEXT NOT NULL,
+		disabled   INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);`,
+	// Per-account API tokens for the CLI/CI (Bearer). token_hash is the SHA-256
+	// of the presented token (the raw token is shown once at creation).
+	`CREATE TABLE IF NOT EXISTS api_tokens (
+		id           TEXT PRIMARY KEY,
+		user_name    TEXT NOT NULL,
+		token_hash   TEXT NOT NULL UNIQUE,
+		label        TEXT,
+		created_at   TEXT NOT NULL,
+		last_used_at TEXT,
+		revoked_at   TEXT
+	);`,
+	// OIDC SSO config for the admin surface — single row (id=1). The client
+	// secret is AEAD-encrypted (same cipher as provider/model keys). Configured
+	// at runtime from the UI, not Helm.
+	`CREATE TABLE IF NOT EXISTS oidc_config (
+		id                   INTEGER PRIMARY KEY CHECK (id = 1),
+		issuer               TEXT NOT NULL,
+		client_id            TEXT NOT NULL,
+		client_secret_cipher BLOB,
+		redirect_url         TEXT,
+		allowed_domains      TEXT,
+		enabled              INTEGER NOT NULL DEFAULT 0,
+		updated_at           TEXT NOT NULL
+	);`,
+
 	`CREATE INDEX IF NOT EXISTS grants_by_agent  ON grants(agent_ns, agent_name);`,
 	`CREATE INDEX IF NOT EXISTS grants_by_secret ON grants(secret_id);`,
 	`CREATE INDEX IF NOT EXISTS git_repo_grants_by_agent ON git_repo_grants(agent_ns, agent_name);`,
@@ -289,6 +322,7 @@ var migrations = []string{
 	`CREATE INDEX IF NOT EXISTS runs_by_phase     ON runs(phase);`,
 	`CREATE INDEX IF NOT EXISTS run_outputs_by_run ON run_outputs(run_id);`,
 	`CREATE INDEX IF NOT EXISTS artifact_tokens_by_artifact ON artifact_tokens(artifact_id);`,
+	`CREATE INDEX IF NOT EXISTS api_tokens_by_user ON api_tokens(user_name);`,
 	`CREATE INDEX IF NOT EXISTS audit_by_ts       ON audit(ts);`,
 }
 
