@@ -1,6 +1,38 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+)
+
+// The Slack router only offers enabled agents to the classifier, so a disabled
+// agent (e.g. a seeded cloud agent nobody uses) is never routed to.
+func TestRoutableAgents_SkipsDisabled(t *testing.T) {
+	long := strings.Repeat("x", 400)
+	aws := clawv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "aws-ops", Namespace: "claw-agents"}}
+	aws.SetDisabled(true)
+	got := routableAgents([]clawv1alpha1.Agent{
+		{ObjectMeta: metav1.ObjectMeta{Name: "general", Namespace: "claw-agents"}},
+		aws,
+		{ObjectMeta: metav1.ObjectMeta{Name: "gcp-ops", Namespace: "claw-agents"},
+			Spec: clawv1alpha1.AgentSpec{Model: &clawv1alpha1.ModelSpec{SystemPrompt: long}}},
+	})
+	if len(got) != 2 || got[0].Name != "general" || got[1].Name != "gcp-ops" {
+		t.Fatalf("routable = %+v, want general + gcp-ops", got)
+	}
+	if got[0].Description != "general" || len(got[1].Description) != 300 {
+		t.Fatalf("descriptions: %q / %d chars", got[0].Description, len(got[1].Description))
+	}
+	// Annotation values other than "true" don't disable.
+	aws.Annotations[clawv1alpha1.AnnotationDisabled] = "false"
+	if len(routableAgents([]clawv1alpha1.Agent{aws})) != 1 {
+		t.Fatal(`only "true" should disable an agent`)
+	}
+}
 
 func TestDeriveCloudImage(t *testing.T) {
 	cases := []struct {

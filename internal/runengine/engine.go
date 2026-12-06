@@ -199,6 +199,13 @@ func (e *Engine) evaluate(ctx context.Context, run store.Run) {
 		lg.Error(err, "load agent")
 		return
 	}
+	// A disabled agent takes no new runs. Fail rather than hold the run: an
+	// agent can stay disabled indefinitely, and a held run would fire long after
+	// anyone was waiting on it if the agent were re-enabled.
+	if agent.IsDisabled() {
+		e.failRun(ctx, run.ID, "agent "+run.AgentNamespace+"/"+run.AgentName+" is disabled", lg)
+		return
+	}
 	digest := agent.Status.SelectedImageDigest
 	specHash := agent.Status.AgentSpecHash
 

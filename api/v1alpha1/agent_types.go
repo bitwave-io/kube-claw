@@ -193,6 +193,35 @@ type AgentList struct {
 	Items           []Agent `json:"items"`
 }
 
+// AnnotationDisabled marks an Agent disabled when set to "true". A disabled
+// agent keeps its configuration, workflows, grants and history but takes no new
+// runs: the Slack router stops offering it, the run engine fails runs queued
+// for it, warm sessions stop claiming turns, and Streams bindings stop claiming
+// work. Runs already in flight finish.
+//
+// It is an annotation rather than a spec field on purpose: toggling it must not
+// change the spec hash secret grants are bound to (re-enabling shouldn't force
+// re-approval), and it needs no CRD upgrade — Helm never upgrades CRDs, so a new
+// spec field would be silently pruned on installs that only self-update.
+const AnnotationDisabled = "claw.run/disabled"
+
+// IsDisabled reports whether the agent is disabled (see AnnotationDisabled).
+func (a *Agent) IsDisabled() bool {
+	return a.Annotations[AnnotationDisabled] == "true"
+}
+
+// SetDisabled sets or clears AnnotationDisabled.
+func (a *Agent) SetDisabled(disabled bool) {
+	if !disabled {
+		delete(a.Annotations, AnnotationDisabled)
+		return
+	}
+	if a.Annotations == nil {
+		a.Annotations = map[string]string{}
+	}
+	a.Annotations[AnnotationDisabled] = "true"
+}
+
 func init() {
 	SchemeBuilder.Register(&Agent{}, &AgentList{})
 }

@@ -737,6 +737,8 @@ fieldset.bare[disabled] { opacity: .85; }
 .agent-card-meta .badge .icon { width: 12px; height: 12px; margin-right: 4px; vertical-align: -1px; }
 .agent-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   border-top: 1px solid var(--border); padding-top: 12px; }
+.agent-card.is-disabled .agent-avatar { background: var(--surface-3); color: var(--text-3); }
+.agent-card.is-disabled .agent-card-title { color: var(--text-2); }
 
 .choice-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; margin-top: 8px; }
 .choice-grid > .panel + .panel { margin-top: 0; }

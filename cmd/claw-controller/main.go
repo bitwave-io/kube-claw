@@ -177,19 +177,7 @@ func main() {
 			if err := reader.List(ctx, &list, client.InNamespace("claw-agents")); err != nil {
 				return nil
 			}
-			out := make([]slackrouter.AgentChoice, 0, len(list.Items))
-			for i := range list.Items {
-				a := &list.Items[i]
-				desc := a.Name
-				if a.Spec.Model != nil && a.Spec.Model.SystemPrompt != "" {
-					desc = a.Spec.Model.SystemPrompt
-					if len(desc) > 300 {
-						desc = desc[:300]
-					}
-				}
-				out = append(out, slackrouter.AgentChoice{Namespace: a.Namespace, Name: a.Name, Description: desc})
-			}
-			return out
+			return routableAgents(list.Items)
 		}
 		// LLM agent router: with an Anthropic key, classify each new request and
 		// pick the best-fit agent (which carries its own image + prompt).
@@ -273,6 +261,7 @@ func main() {
 		EnableFakeSlackEvents: os.Getenv("CLAW_ENABLE_FAKE_SLACK") == "true",
 		Upgrades:              upgradeOrNil(upgradeCoord),
 		Streams:               streamsSvc,
+		DefaultAgent:          defaultAgent,
 	}
 	// Agent-facing listener (runner callbacks; uncached reader so /v1/agents works
 	// without waiting on caches).
@@ -379,6 +368,28 @@ func main() {
 		log.Error(err, "manager exited with error")
 		os.Exit(1)
 	}
+}
+
+// routableAgents turns the agent CRDs into the router's choices: each enabled
+// agent with a "what it does" description (its seed prompt, truncated). A
+// disabled agent is left out, so the classifier never routes a request to it.
+func routableAgents(items []clawv1alpha1.Agent) []slackrouter.AgentChoice {
+	out := make([]slackrouter.AgentChoice, 0, len(items))
+	for i := range items {
+		a := &items[i]
+		if a.IsDisabled() {
+			continue
+		}
+		desc := a.Name
+		if a.Spec.Model != nil && a.Spec.Model.SystemPrompt != "" {
+			desc = a.Spec.Model.SystemPrompt
+			if len(desc) > 300 {
+				desc = desc[:300]
+			}
+		}
+		out = append(out, slackrouter.AgentChoice{Namespace: a.Namespace, Name: a.Name, Description: desc})
+	}
+	return out
 }
 
 // parseSlackRoutes parses CLAW_SLACK_ROUTES (a JSON array of routes) into the

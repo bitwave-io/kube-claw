@@ -33,7 +33,7 @@ const secretMountDir = "/var/run/claw/secrets/"
 type agentCard struct {
 	Name, Title, Initial, Summary, Toolbox, Phase, Owner string
 	Workflows, Secrets                                   int
-	CanManage                                            bool
+	CanManage, Disabled                                  bool
 }
 
 func (s *Server) agentsPage(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +45,8 @@ func (s *Server) agentsPage(w http.ResponseWriter, r *http.Request) {
 		owner := a.Annotations[annCreatedBy]
 		c := agentCard{Name: a.Name, Title: agentTitle(&a), Summary: firstLine(s.agentInstructions(r, &a), 220),
 			Toolbox: a.Spec.BaseImageRef, Phase: a.Status.Phase, Owner: ownerLabel(r, owner),
-			Workflows: len(workflowsFor(wfs, a.Name)), Secrets: len(a.Spec.Secrets), CanManage: canManage(r, owner)}
+			Workflows: len(workflowsFor(wfs, a.Name)), Secrets: len(a.Spec.Secrets), CanManage: canManage(r, owner),
+			Disabled: a.IsDisabled()}
 		if c.Toolbox == "" && a.Spec.Image != "" {
 			c.Toolbox = "custom image"
 		}
@@ -55,8 +56,11 @@ func (s *Server) agentsPage(w http.ResponseWriter, r *http.Request) {
 		}
 		cards = append(cards, c)
 	}
-	// The viewer's own agents first, then by name.
+	// Enabled before disabled; the viewer's own agents first; then by name.
 	sort.SliceStable(cards, func(i, j int) bool {
+		if cards[i].Disabled != cards[j].Disabled {
+			return !cards[i].Disabled
+		}
 		if (cards[i].Owner == "you") != (cards[j].Owner == "you") {
 			return cards[i].Owner == "you"
 		}
@@ -72,10 +76,10 @@ const agentsBody = `{{define "actions"}}<div class=page-actions><a class="btn bt
 {{if .D.Error}}<div class="callout callout-bad">{{icon "alert"}}<div class=callout-body>{{.D.Error}}</div></div>{{end}}
 {{if .D.Notice}}<div class="callout callout-ok">{{icon "check"}}<div class=callout-body>{{.D.Notice}}</div></div>{{end}}
 {{if .D.Agents}}<div class=card-grid>
-{{range .D.Agents}}<article class="panel agent-card">
+{{range .D.Agents}}<article class="panel agent-card{{if .Disabled}} is-disabled{{end}}">
 <div class=agent-card-head><span class=agent-avatar aria-hidden=true>{{.Initial}}</span>
 <div class="cell-stack grow"><a class=agent-card-title href="/ui/agents/edit?name={{.Name}}">{{.Title}}</a><span class="cell-sub mono">{{.Name}}</span></div>
-{{if .Phase}}{{template "pill" .Phase}}{{end}}</div>
+{{if .Disabled}}{{template "pill" "disabled"}}{{else if .Phase}}{{template "pill" .Phase}}{{end}}</div>
 <p class="agent-card-desc clamp-3">{{if .Summary}}{{.Summary}}{{else}}<span class=faint>No instructions yet.</span>{{end}}</p>
 <div class=agent-card-meta>{{if .Toolbox}}<span class=badge>{{icon "layers"}}{{.Toolbox}}</span>{{end}}
 <span class="badge{{if .Workflows}} badge-accent{{end}}">{{icon "zap"}}{{plural .Workflows "workflow"}}</span>
@@ -111,6 +115,8 @@ type agentFormData struct {
 	Workflows []workflowRow
 	Runs      []recentRun
 	Phase     string
+	Disabled  bool
+	IsDefault bool // Slack's fallback agent — can't be disabled
 }
 
 func (s *Server) agentNewPage(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +139,7 @@ func (s *Server) agentEditPage(w http.ResponseWriter, r *http.Request) {
 	d := s.agentFormBase(r)
 	owner := a.Annotations[annCreatedBy]
 	d.CanManage, d.Owner, d.Phase = canManage(r, owner), ownerLabel(r, owner), a.Status.Phase
+	d.Disabled, d.IsDefault = a.IsDisabled(), s.DefaultAgent != "" && a.Name == s.DefaultAgent
 	d.Form = agentForm{Edit: true, Name: a.Name, DisplayName: a.Spec.DisplayName, Prompt: s.agentInstructions(r, &a),
 		Toolbox: a.Spec.BaseImageRef, IdleTimeout: a.Spec.Runtime.IdleTimeout, Secrets: map[string]bool{}}
 	if a.Spec.BaseImageRef == "" {
@@ -174,9 +181,10 @@ func (s *Server) renderAgentForm(w http.ResponseWriter, r *http.Request, code in
 }
 
 const agentFormBody = `{{define "actions"}}{{if .D.Form.Edit}}<div class=page-actions><a class="btn btn-secondary btn-sm" href="/ui/workflows/new?agent={{.D.Form.Name}}">{{icon "zap"}}Add workflow</a></div>{{end}}{{end}}{{with .D}}
-<p class=lede>{{if .Form.Edit}}<code>{{.Form.Name}}</code>{{if .Phase}} · {{template "pill" .Phase}}{{end}}{{if .Owner}} · created by {{.Owner}}{{end}}{{else}}Describe the job, pick a toolbox, and you're done. You can connect it to Slack, a schedule, a queue or your app afterwards.{{end}}</p>
+<p class=lede>{{if .Form.Edit}}<code>{{.Form.Name}}</code>{{if .Disabled}} · {{template "pill" "disabled"}}{{else if .Phase}} · {{template "pill" .Phase}}{{end}}{{if .Owner}} · created by {{.Owner}}{{end}}{{else}}Describe the job, pick a toolbox, and you're done. You can connect it to Slack, a schedule, a queue or your app afterwards.{{end}}</p>
 {{if .Error}}<div class="callout callout-bad">{{icon "alert"}}<div class=callout-body><div class=callout-title>That didn't work</div>{{.Error}}</div></div>{{end}}
 {{if .Notice}}<div class="callout callout-ok">{{icon "check"}}<div class=callout-body>{{.Notice}}</div></div>{{end}}
+{{if .Disabled}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>This agent is disabled</div>It takes no new runs: Slack won't route to it, and its workflows don't start it. Its settings, workflows and history are kept{{if .CanManage}} — <a href="#availability">enable it</a> to bring it back{{end}}.</div></div>{{end}}
 {{if and .Form.Edit (not .CanManage)}}<div class="callout callout-info">{{icon "info"}}<div class=callout-body>Only {{if .Owner}}{{.Owner}}{{else}}an admin{{end}} or an admin can change this agent. You can still use it in your own workflows.</div></div>{{end}}
 {{if not .Images}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>No toolboxes yet</div>An admin needs to register a base image (on the Images page) before agents can be created.</div></div>{{end}}
 <form method=post action="{{if .Form.Edit}}/ui/agents/update{{else}}/ui/agents/create{{end}}" class="panel panel-narrow form agent-form">
@@ -227,7 +235,15 @@ const agentFormBody = `{{define "actions"}}{{if .D.Form.Edit}}<div class=page-ac
 <div class=section-head><h2>Recent runs</h2></div>
 {{template "runs" .Runs}}
 
-{{if .CanManage}}<div class=section-head><h2>Delete</h2></div>
+{{if .CanManage}}<div class=section-head id=availability><h2>{{if .Disabled}}Enable{{else}}Disable{{end}}</h2></div>
+<form method=post action=/ui/agents/enabled class="panel panel-narrow">
+<input type=hidden name=name value="{{.Form.Name}}"><input type=hidden name=enabled value="{{if .Disabled}}true{{else}}false{{end}}">
+{{if .Disabled}}<p class=small>Turn it back on: Slack can route to it again and its workflows resume. Secret grants it already holds still apply.</p>
+<button class="btn-secondary btn-sm">Enable agent</button>
+{{else if .IsDefault}}<p class="small muted">This is the default agent — Slack sends onboarded channels and DMs no other agent fits here, so it can't be disabled.</p>
+{{else}}<p class=small>Keep the agent but stop it taking new runs — Slack stops routing to it and its workflows stop starting it. Runs already going finish. You can turn it back on any time.</p>
+<button class="btn-secondary btn-sm">Disable agent</button>{{end}}</form>
+<div class=section-head><h2>Delete</h2></div>
 <form method=post action=/ui/agents/delete class="panel panel-narrow danger-zone" onsubmit="return confirm('Delete this agent? Its conversations stay in Activity.')">
 <input type=hidden name=name value="{{.Form.Name}}">
 <p class=small>Deleting removes the agent. Remove its workflows first.</p>
@@ -367,6 +383,31 @@ func (s *Server) uiDeleteAgent(w http.ResponseWriter, r *http.Request) {
 			Detail: map[string]any{"agent": agentsNS + "/" + name}})
 	})
 	redirectNotice(w, r, "/ui/agents", "Deleted "+name+".")
+}
+
+// uiSetAgentEnabled disables or re-enables an agent (creator or admin).
+func (s *Server) uiSetAgentEnabled(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("name")
+	var a clawv1alpha1.Agent
+	if err := s.K8s.Get(r.Context(), client.ObjectKey{Namespace: agentsNS, Name: name}, &a); err != nil {
+		redirectError(w, r, "/ui/agents", "agent "+name+" was not found")
+		return
+	}
+	if !canManage(r, a.Annotations[annCreatedBy]) {
+		s.forbidden(w, r)
+		return
+	}
+	enabled := r.FormValue("enabled") == "true"
+	if err := s.setAgentEnabled(r.Context(), &a, enabled, streamsActor(r)); err != nil {
+		redirectError(w, r, "/ui/agents/edit?name="+name, err.Error())
+		return
+	}
+	msg := "Disabled " + name + ". It won't take new runs until you enable it."
+	if enabled {
+		msg = "Enabled " + name + "."
+	}
+	redirectNotice(w, r, "/ui/agents/edit?name="+name, msg)
 }
 
 // saveAgentPrompt writes the editable prompt (which the run engine prefers

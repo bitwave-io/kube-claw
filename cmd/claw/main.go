@@ -348,6 +348,28 @@ func newAgentsCmd() *cobra.Command {
 	create.Flags().StringVar(&idle, "idle-timeout", "15m", "scale-to-zero idle timeout")
 	create.Flags().StringArrayVar(&secretSpecs, "secret", nil, "secret as name:path:ENVVAR (repeatable)")
 	c.AddCommand(create)
+
+	// enable/disable: a disabled agent keeps its config, workflows and history but
+	// takes no new runs (Slack stops routing to it; its workflows don't start it).
+	for _, t := range []struct {
+		verb, short string
+		enabled     bool
+	}{
+		{"disable", "Disable an agent: keep it, but stop it taking new runs", false},
+		{"enable", "Re-enable a disabled agent", true},
+	} {
+		var toggleNS string
+		cmd := &cobra.Command{Use: t.verb + " NAME", Short: t.short, Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, a []string) error {
+				if err := apiJSON(http.MethodPost, "/v1/agents/"+toggleNS+"/"+a[0]+"/enabled", map[string]any{"enabled": t.enabled}, nil); err != nil {
+					return err
+				}
+				fmt.Printf("%sd %s/%s\n", t.verb, toggleNS, a[0])
+				return nil
+			}}
+		cmd.Flags().StringVar(&toggleNS, "namespace", "claw-agents", "namespace")
+		c.AddCommand(cmd)
+	}
 	return c
 }
 

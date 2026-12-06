@@ -75,6 +75,10 @@ type Server struct {
 	Upgrades UpgradeAPI
 	// Streams is the work-queue integration (bindings + dispatcher; nil = off).
 	Streams *streams.Service
+	// DefaultAgent is the agent Slack falls back to (channel onboarding, DMs the
+	// router can't place). It can't be disabled — that would silently drop those
+	// messages. Empty = no guard.
+	DefaultAgent string
 }
 
 // NeedLeaderElection lets the API run on every replica (false = not gated).
@@ -211,6 +215,7 @@ func (s *Server) adminHandler() http.Handler {
 	// Agents.
 	mux.HandleFunc("GET /v1/agents", s.listAgents)
 	mux.HandleFunc("POST /v1/agents", s.createAgent)
+	mux.HandleFunc("POST /v1/agents/{ns}/{name}/enabled", s.apiSetAgentEnabled)
 	// Runs (operator/CLI visibility — agents use the /runs/{id}/* sub-paths on
 	// the agent listener, not these).
 	mux.HandleFunc("POST /v1/runs", s.createRun)
@@ -294,6 +299,7 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /ui/agents/create", s.uiCreateAgent)
 	mux.HandleFunc("POST /ui/agents/update", s.agentUpdate)
 	mux.HandleFunc("POST /ui/agents/delete", s.uiDeleteAgent)
+	mux.HandleFunc("POST /ui/agents/enabled", s.uiSetAgentEnabled)
 	mux.HandleFunc("GET /ui/workflows", s.workflowsPage)
 	mux.HandleFunc("GET /ui/workflows/new", s.workflowNewPage)
 	mux.HandleFunc("POST /ui/workflows/create", s.uiCreateWorkflow)
@@ -448,6 +454,7 @@ type agentView struct {
 	Name      string `json:"name"`
 	Phase     string `json:"phase"`
 	Digest    string `json:"digest"`
+	Disabled  bool   `json:"disabled"`
 }
 
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
@@ -457,8 +464,9 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]agentView, 0, len(list.Items))
-	for _, a := range list.Items {
-		out = append(out, agentView{a.Namespace, a.Name, a.Status.Phase, a.Status.SelectedImageDigest})
+	for i := range list.Items {
+		a := &list.Items[i]
+		out = append(out, agentView{a.Namespace, a.Name, a.Status.Phase, a.Status.SelectedImageDigest, a.IsDisabled()})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

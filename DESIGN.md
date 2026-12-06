@@ -525,6 +525,7 @@ claw secret grant revoke GRANT_ID --reason TEXT
 claw run create --agent NAME --input TEXT   # trigger a run directly (POST /v1/runs) — no Slack
 claw runs list | show RUN_ID | logs RUN_ID
 claw agents list | wake AGENT | sleep AGENT
+claw agents disable AGENT | enable AGENT     # keep the agent, stop/resume new runs (§26.3)
 ```
 
 ---
@@ -1281,6 +1282,27 @@ the secret's approvers). The builder writes the Agent CRD (`spec.model.systemPro
 used by the Slack router to pick an agent) and the editable prompt in the store (used
 by the run engine), so the two never drift. Delete is refused while workflows still
 reference the agent.
+
+**Disable** keeps an agent but takes it out of service — the answer for agents you
+don't use but don't want to delete (the seeded `gcp-ops`/`aws-ops`/`azure-ops` are
+create-only seeds, so deleting one just re-seeds it on the next boot). It is the
+`claw.run/disabled: "true"` annotation, not a spec field, so toggling it never
+changes `agentSpecHash` (grants survive a disable/enable round trip) and needs no CRD
+upgrade. A disabled agent:
+
+- is left out of the Slack router's classifier choices;
+- has queued runs failed by the run engine (`agentrun.failed`, reason "… is
+  disabled") rather than held, including follow-up turns a warm session pod tries
+  to claim;
+- makes its Streams bindings stop claiming (the reason shows as the binding's error);
+- is missing from the new-workflow agent picker; existing workflows are kept and
+  resume when it is re-enabled.
+
+Runs already in flight finish. The creator or an admin toggles it from the agent's
+page; admins also via `claw agents disable|enable NAME` (`POST
+/v1/agents/{ns}/{name}/enabled`). The default agent (`--default-agent`, where Slack
+sends onboarded channels and unplaced DMs) can't be disabled. Both directions are
+audited (`agent.disabled` / `agent.enabled`).
 
 ### 26.4 Workflows: trigger → agent → result
 

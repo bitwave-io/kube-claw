@@ -62,6 +62,7 @@ func TestRoleGate_MemberAllowlist(t *testing.T) {
 		{"POST", "/ui/requests/approve"}, {"POST", "/ui/secrets/rotate"}, {"POST", "/ui/users"},
 		{"POST", "/ui/settings"}, {"POST", "/ui/models"}, {"POST", "/ui/base-images"},
 		{"GET", "/v1/runs"}, {"POST", "/v1/runs"}, {"GET", "/v1/agents"}, {"POST", "/v1/agents"},
+		{"POST", "/v1/agents/claw-agents/gcp-cost/enabled"},
 		{"POST", "/v1/secrets"}, {"GET", "/v1/secret-requests"}, {"GET", "/v1/users"},
 		{"POST", "/v1/streams/bindings"}, {"GET", "/v1/schedules"}, {"GET", "/v1/connectors"},
 	}
