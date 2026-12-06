@@ -28,18 +28,24 @@ func taskTrigger() string {
 	return ""
 }
 
-// taskNotes replace the Slack chat notes for an autonomous task run.
-func taskNotes() []string {
-	return []string{
+// taskNotes replace the Slack chat notes for an autonomous task run. The
+// built-in bash tool's limits are included only when that tool is in use (a
+// harnessed run has its own shell with its own limits).
+func taskNotes(builtinBash bool) []string {
+	notes := []string{
 		"You are processing ONE work item from a Streams work queue, autonomously. No human is watching this run or can answer questions mid-task: do not ask for clarification — make reasonable, clearly stated assumptions and finish the job.",
-		"Bash commands are killed after 90 seconds and long output is truncated — use non-interactive flags, and narrow output with grep/head/--format instead of dumping everything.",
+	}
+	if builtinBash {
+		notes = append(notes, bashLimitNote)
+	}
+	return append(notes,
 		"Work methodically: inspect the input, do the work with your tools, verify the result, then call `submit_result` exactly once with the final JSON output. The output must satisfy the queue's output schema when one is given; if Streams rejects it, the tool tells you why — fix the output and call it again.",
 		"`submit_result` is the ONLY way your work is recorded. Your final text reply is just a short log line for operators (what you did, any assumptions) — keep it to a few sentences of plain text.",
 		"If the task truly cannot be completed (bad input, missing access, out of scope), call `submit_result` with outcome \"failed\" and an output that explains why, if the schema allows it. Otherwise end with a one-line reason and the item will be retried or routed to a human.",
 		"Use the optional `outcome` only for a meaningful classification of the result (e.g. \"failed\", \"needs_review\") — the queue may route outcomes to human review. Leave it empty for a normal result.",
 		"Credentials: use the ones already provided to you. `request_secret` can install a credential you're granted; asking for one you are NOT granted goes to a human approver and may take hours — only do that if the task cannot be done without it.",
 		"Prefer read-only commands unless the task explicitly calls for changes, and never take actions beyond the scope of this one work item.",
-	}
+	)
 }
 
 // submitResultTool is the task-mode result tool.
@@ -103,7 +109,7 @@ func (s *agentSession) submitResult(ctx context.Context, output json.RawMessage,
 	if s.controllerURL == "" || s.currentRunID() == "" || os.Getenv("CLAW_TOKEN") == "" {
 		return "submit_result is unavailable in this run (no controller binding)."
 	}
-	if s.taskSubmitted {
+	if s.isTaskSubmitted() {
 		return "A result was already submitted for this work item — don't submit again. Finish with a short summary."
 	}
 	body, err := json.Marshal(map[string]any{"output": normalizeOutput(output), "outcome": strings.TrimSpace(outcome)})
@@ -119,7 +125,7 @@ func (s *agentSession) submitResult(ctx context.Context, output json.RawMessage,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusConflict {
-		s.taskSubmitted = true
+		s.setTaskSubmitted()
 		return "A result was already recorded for this work item. Finish with a short summary."
 	}
 	if resp.StatusCode >= 300 {
@@ -129,7 +135,7 @@ func (s *agentSession) submitResult(ctx context.Context, output json.RawMessage,
 		ItemStatus string `json:"itemStatus"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
-	s.taskSubmitted = true
+	s.setTaskSubmitted()
 	switch out.ItemStatus {
 	case "pending_review":
 		return "Result submitted — it's waiting for human review in Streams. Finish with a short plain-text summary of what you did."

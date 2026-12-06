@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# acli wrapper: log the Atlassian CLI in from the materialized credential the
+# first time it is used in this pod, then run the real binary. The token goes to
+# `acli jira auth login` on stdin — never onto a command line or into the env.
+set -uo pipefail
+# Invoked through a /usr/local/bin symlink: resolve it to find our siblings.
+self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || self="${BASH_SOURCE[0]}"
+. "$(dirname "$self")/claw-wrap-lib.sh"
+
+real="${CLAW_REAL_ACLI:-/usr/local/lib/claw/libexec/acli}"
+
+if token="$(claw_cred atlassian token)"; then
+  site="$(claw_cred atlassian site)" || site=""
+  email="$(claw_cred atlassian email)" || email=""
+  if [ -z "$site" ] || [ -z "$email" ]; then
+    echo 'claw: the atlassian-token secret must be JSON: {"site":"<you>.atlassian.net","email":"<account email>","token":"<API token>"}' >&2
+  else
+    state="${HOME:-/workspace}/.cache/claw"
+    # Re-login when the credential changes (rotation, a different site).
+    marker="$state/acli-$(printf '%s|%s|%s' "$site" "$email" "$token" | sha256sum | cut -c1-16)"
+    if [ ! -e "$marker" ]; then
+      mkdir -p "$state"
+      if printf '%s' "$token" | "$real" jira auth login --site "$site" --email "$email" --token >"$state/acli-login.log" 2>&1; then
+        : >"$marker"
+      else
+        # acli draws a spinner; keep only its last line, minus the escape codes.
+        why="$(tr '\r' '\n' <"$state/acli-login.log" | sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' | grep -v '^[[:space:]]*$' | tail -n 1)"
+        echo "claw: acli login to $site as $email failed: ${why:-unknown error}" >&2
+      fi
+    fi
+  fi
+fi
+exec "$real" "$@"

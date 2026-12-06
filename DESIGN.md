@@ -1333,6 +1333,79 @@ Workflows / Agents); their `/v1` APIs are unchanged and stay admin-only.
 
 ---
 
+## 27. The coding preset: an external harness (Claude Code)
+
+Operator-facing description: [`docs/coding-agent.md`](docs/coding-agent.md). This
+section records the decisions.
+
+### 27.1 Shape
+
+A preset is still a base image plus a seeded agent (`coding` / `coder`). What is
+new is that the image names a **harness**: `ENV CLAW_HARNESS=claude-code`. With
+it set, `claw-runner` keeps the session — claim-next, progress heartbeat, stop,
+outputs, the usage footer, task mode — and delegates each turn to
+`claude -p --output-format stream-json --resume <session>` instead of its own
+tool loop. An unknown harness, or a missing CLI, fails the pod with a message in
+the thread: silently falling back to the built-in loop would drop the hooks.
+
+Chosen over AWS's open-source Strands Harness because Claude Code is a coding
+harness with a hook system that maps directly onto the three behaviours needed
+(block a push, inject a message, check before finishing), and because the runner
+already speaks the Anthropic API. The harness is selected by name so another one
+can be added beside it.
+
+### 27.2 Across the process boundary
+
+| | How | Why |
+|---|---|---|
+| Model API key | loopback reverse proxy in the runner; Claude Code gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and a placeholder key | Everything the agent runs inherits Claude Code's environment. The key must not be in it (review Finding #4). |
+| Session token | not passed (`toolEnv`) | Same. |
+| kube-claw tools | MCP over the same loopback listener (`/mcp`), generated from the built-in loop's tool list minus `bash` and `switch_model` | One implementation of each tool (`dispatchTool`) for both loops. |
+| Mid-turn messages | files in an inbox directory, read by a `PostToolUse` hook | Claude Code has no stdin channel for a running `-p` turn. Anything undelivered when it exits is replayed as a follow-up turn before a reply is posted. |
+| The reply | the stream's first `result`, prefixed with the text written before a `Stop`-hook block | Claude Code's `result` is only what followed the block; without this the review itself would be lost. |
+| End of a turn | the first `result` is final; a CLI still alive 5s later is interrupted, then every process carrying the session's env marker is killed | With a background task running, Claude Code prints its result and then stays alive until the task ends (forever, for a dev server), and its shell commands run in sessions of their own, out of reach of a process-group signal — so a forced kill leaves them running. Measured against the real CLI. |
+
+The loopback listener is reachable by anything in the pod, including the agent's
+shell. That is acceptable by construction: it offers only what the agent may
+already do (call its tools, call its model) and never returns the key.
+
+### 27.3 Hooks and credentials
+
+Hooks ship as Claude Code managed settings (root-owned; `allowManagedHooksOnly`),
+so neither the agent nor a cloned repository can change them. Tokens stay in
+`/var/run/claw/secrets`: git reads them through a credential helper, `glab`/`gh`
+through wrappers that set the token for one process, and both answer only for
+the host named *in the secret* — not the repository's remote, not a flag, not
+`$GITLAB_HOST`.
+
+These are guardrails. The agent runs as the uid that can read the token, and the
+guard is a pattern check on shell text. The boundaries are the token's scope,
+server-side branch protection and the pod sandbox; the docs say so.
+
+### 27.4 Pod sizing without touching the CRD
+
+The coding image needs more than 256Mi and more than 30 minutes. Sizing is
+resolved in three layers: the built-in defaults, then `BaseImageDefaults` keyed
+on the agent's `baseImageRef` (so any agent on `coding` works, and the numbers
+can change in a release — seeded agents are create-only), then the agent's
+`claw.run/resources` and `claw.run/max-session-duration` annotations.
+
+Annotations rather than `spec` fields, for the reasons `claw.run/disabled` is
+one: Helm never upgrades CRDs, so a new field would be silently pruned on
+installs that only self-update, and sizing must not change the spec hash that
+secret grants are bound to.
+
+### 27.5 Not built
+
+- A persistent workspace. Work survives only by being pushed.
+- Non-Anthropic models for this harness.
+- SSH remotes / deploy keys.
+- Per-agent protected-branch lists (today: `CLAW_PROTECTED_BRANCHES` in a
+  derived image).
+- A sizing editor in the console (annotations are set with `kubectl`).
+
+---
+
 ## GSTACK REVIEW REPORT
 
 | Review | Trigger | Why | Runs | Status | Findings |

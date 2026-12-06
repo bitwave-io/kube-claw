@@ -4,6 +4,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/traego/kube-claw/internal/store"
 )
 
@@ -106,5 +109,94 @@ func TestApplyTaskMode(t *testing.T) {
 	ApplyTaskMode(job2, "streams", time.Minute)
 	if got := *job2.Spec.ActiveDeadlineSeconds; got != 1800 {
 		t.Fatalf("deadline = %d, want the 1800s default kept", got)
+	}
+}
+
+func TestApplyAgentOverrides(t *testing.T) {
+	run := store.Run{ID: "run-code", AgentName: "coder", AgentNamespace: "claw-agents"}
+	qty := func(l corev1.ResourceList, n corev1.ResourceName) string { q := l[n]; return q.String() }
+
+	// Unset → the defaults are untouched.
+	job := BuildRunJob(run, "img", "http://c", "x", "", "", "", "")
+	ApplyAgentOverrides(job, nil, "")
+	res := job.Spec.Template.Spec.Containers[0].Resources
+	if qty(res.Limits, corev1.ResourceMemory) != "256Mi" || *job.Spec.ActiveDeadlineSeconds != 1800 {
+		t.Fatalf("defaults changed: limits=%v deadline=%d", res.Limits, *job.Spec.ActiveDeadlineSeconds)
+	}
+
+	// Explicit sizing + a longer session ceiling.
+	job = BuildRunJob(run, "img", "http://c", "x", "", "", "", "")
+	ApplyAgentOverrides(job, &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: mustQty("500m"), corev1.ResourceMemory: mustQty("1Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: mustQty("2"), corev1.ResourceMemory: mustQty("4Gi")},
+	}, "2h")
+	res = job.Spec.Template.Spec.Containers[0].Resources
+	if qty(res.Requests, corev1.ResourceMemory) != "1Gi" || qty(res.Limits, corev1.ResourceMemory) != "4Gi" ||
+		qty(res.Requests, corev1.ResourceCPU) != "500m" || qty(res.Limits, corev1.ResourceCPU) != "2" {
+		t.Fatalf("resources = %+v", res)
+	}
+	if got := *job.Spec.ActiveDeadlineSeconds; got != 7200 {
+		t.Fatalf("deadline = %d, want 7200", got)
+	}
+	// Task mode still only raises: a 40m budget must not shrink a 2h ceiling.
+	ApplyTaskMode(job, "streams", 40*time.Minute)
+	if got := *job.Spec.ActiveDeadlineSeconds; got != 7200 {
+		t.Fatalf("deadline after task mode = %d, want 7200 kept", got)
+	}
+
+	// One-sided values never produce request > limit (the apiserver would reject
+	// the pod and the engine would retry the Job forever).
+	job = BuildRunJob(run, "img", "http://c", "x", "", "", "", "")
+	ApplyAgentOverrides(job, &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: mustQty("2")},       // over the 500m default limit
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: mustQty("64Mi")}, // under the 128Mi default request
+	}, "not-a-duration")
+	res = job.Spec.Template.Spec.Containers[0].Resources
+	if qty(res.Limits, corev1.ResourceCPU) != "2" {
+		t.Errorf("cpu limit = %s, want lifted to the 2-core request", qty(res.Limits, corev1.ResourceCPU))
+	}
+	if qty(res.Requests, corev1.ResourceMemory) != "64Mi" {
+		t.Errorf("memory request = %s, want pulled down to the 64Mi limit", qty(res.Requests, corev1.ResourceMemory))
+	}
+	if got := *job.Spec.ActiveDeadlineSeconds; got != 1800 {
+		t.Errorf("deadline = %d, want the default kept for an unparseable duration", got)
+	}
+}
+
+// The coding base image gets room for Claude Code + builds by default; the
+// agent's own annotations still win; every other image keeps the small default.
+func TestBaseImageDefaults(t *testing.T) {
+	run := store.Run{ID: "run-code", AgentName: "coder", AgentNamespace: "claw-agents"}
+	qty := func(l corev1.ResourceList, n corev1.ResourceName) string { q := l[n]; return q.String() }
+
+	for _, ref := range []string{"", "gcloud", "aws", "azure", "my-coding"} {
+		if res, max := BaseImageDefaults(ref); res != nil || max != "" {
+			t.Errorf("BaseImageDefaults(%q) = %v, %q — only the coding image has defaults", ref, res, max)
+		}
+	}
+
+	job := BuildRunJob(run, "img", "http://c", "x", "", "", "", "")
+	res, max := BaseImageDefaults("coding")
+	ApplyAgentOverrides(job, res, max)
+	got := job.Spec.Template.Spec.Containers[0].Resources
+	if qty(got.Requests, corev1.ResourceMemory) != "1Gi" || qty(got.Limits, corev1.ResourceMemory) != "4Gi" ||
+		qty(got.Requests, corev1.ResourceCPU) != "500m" || qty(got.Limits, corev1.ResourceCPU) != "2" {
+		t.Errorf("coding sizing = %v", got)
+	}
+	if *job.Spec.ActiveDeadlineSeconds != 7200 {
+		t.Errorf("coding session ceiling = %ds, want 7200", *job.Spec.ActiveDeadlineSeconds)
+	}
+
+	// An agent annotation layers over the image default (here: more memory, a
+	// shorter ceiling) without disturbing what it didn't mention.
+	ApplyAgentOverrides(job, &corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+	}, "45m")
+	got = job.Spec.Template.Spec.Containers[0].Resources
+	if qty(got.Limits, corev1.ResourceMemory) != "8Gi" || qty(got.Requests, corev1.ResourceMemory) != "1Gi" || qty(got.Limits, corev1.ResourceCPU) != "2" {
+		t.Errorf("annotation over image default = %v", got)
+	}
+	if *job.Spec.ActiveDeadlineSeconds != 2700 {
+		t.Errorf("annotated session ceiling = %ds, want 2700", *job.Spec.ActiveDeadlineSeconds)
 	}
 }

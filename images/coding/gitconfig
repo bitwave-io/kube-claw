@@ -1,0 +1,24 @@
+# System git config for the kube-claw coding image (/etc/gitconfig).
+[user]
+	# Default commit identity. An agent's instructions can override it per
+	# session: git config --global user.name / user.email (HOME is writable).
+	name = kube-claw agent
+	email = agent@noreply.kube-claw.com
+[credential]
+	# Answers with a materialized token only for that token's own host (see
+	# claw-git-credential). useHttpPath is off so one token covers a whole host.
+	helper = /usr/local/lib/claw/bin/claw-git-credential
+[init]
+	defaultBranch = main
+[pull]
+	rebase = false
+[push]
+	# `git push` with no arguments pushes the current branch to a same-named
+	# branch, creating it and its upstream on first push.
+	default = current
+	autoSetupRemote = true
+[advice]
+	detachedHead = false
+[safe]
+	# Workspace volumes are owned by the pod's fsGroup, not always this uid.
+	directory = *

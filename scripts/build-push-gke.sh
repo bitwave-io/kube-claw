@@ -6,7 +6,7 @@
 #   PROJECT=my-gcp-project REGION=us-central1 REPO=claw TAG=v1 ./scripts/build-push-gke.sh
 #
 # Optional:
-#   IMAGES="controller runner gcloud aws azure"   # which to build (default: all)
+#   IMAGES="controller runner gcloud aws azure coding"   # which to build (default: all)
 #
 # Prereqs: docker buildx, gcloud, and an Artifact Registry Docker repo:
 #   gcloud artifacts repositories create "$REPO" --repository-format=docker --location="$REGION"
@@ -17,7 +17,7 @@ set -euo pipefail
 : "${REGION:?set REGION, e.g. us-central1}"
 REPO="${REPO:-claw}"
 TAG="${TAG:-$(git rev-parse --short HEAD 2>/dev/null || echo latest)}"
-IMAGES="${IMAGES:-controller runner gcloud aws azure}"
+IMAGES="${IMAGES:-controller runner gcloud aws azure coding}"
 
 REGISTRY="${REGION}-docker.pkg.dev/${PROJECT}/${REPO}"
 PLATFORM="linux/amd64"
@@ -38,6 +38,7 @@ for img in $IMAGES; do
     gcloud)     build gcloud     images/gcloud/Dockerfile ;;
     aws)        build aws        images/aws/Dockerfile ;;
     azure)      build azure      images/azure/Dockerfile ;;
+    coding)     build coding     images/coding/Dockerfile ;;
     *) echo "unknown image '$img'" >&2; exit 2 ;;
   esac
 done
@@ -50,10 +51,10 @@ Done. Reference these in Helm values-gke.yaml (or --set):
   supervisor.repository  = ${REGISTRY}/kube-claw-supervisor
   version                = ${TAG}
 
-The controller auto-registers the gcloud/aws/azure base images on startup,
+The controller auto-registers the gcloud/aws/azure/coding base images on startup,
 deriving their refs from the runner repository (same registry + tag). Point an agent at one
-with:  spec.baseImageRef: gcloud   (or aws / azure)
+with:  spec.baseImageRef: gcloud   (or aws / azure / coding)
 
 If your images don't follow the kube-claw-<name> naming, override the refs with
-the controller flag --cloud-base-images="gcloud=REF,aws=REF,azure=REF".
+the controller flag --cloud-base-images="gcloud=REF,aws=REF,azure=REF,coding=REF".
 EOF

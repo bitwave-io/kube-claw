@@ -37,6 +37,7 @@ var memberRoutes = map[string]bool{
 	"POST /ui/agents/update":            true,
 	"POST /ui/agents/delete":            true,
 	"POST /ui/agents/enabled":           true,
+	"GET /ui/code-hosts":                true,
 	"GET /ui/workflows":                 true,
 	"GET /ui/workflows/new":             true,
 	"POST /ui/workflows/create":         true,

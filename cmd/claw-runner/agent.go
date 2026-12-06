@@ -77,11 +77,16 @@ type agentSession struct {
 	claimTurn func() (runID, text string, ok bool)
 
 	// Task mode (CLAW_TRIGGER=streams): an autonomous queue work item, not a
-	// chat turn. taskSubmitted is set once submit_result succeeds; submitNudged
-	// marks the one reminder given if a turn ends without a result.
+	// chat turn. taskSubmitted is set once submit_result succeeds (guarded by
+	// mu: under the Claude Code harness the tool runs on an HTTP goroutine);
+	// submitNudged marks the one reminder given if a turn ends without a result.
 	taskMode      bool
 	taskSubmitted bool
 	submitNudged  bool
+
+	// harness, when set, runs each turn with an external coding harness (Claude
+	// Code) instead of the built-in tool loop below. See harness.go.
+	harness *claudeHarness
 
 	mu   sync.Mutex // guards step + recent + the interrupt state below
 	step string     // the agent's current narrated step, surfaced by the heartbeat
@@ -172,9 +177,20 @@ func (s *agentSession) takeInterrupts() []string {
 // hasInterrupts reports whether a mid-turn message is waiting to be injected.
 func (s *agentSession) hasInterrupts() bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.interrupts) > 0
+	n := len(s.interrupts)
+	s.mu.Unlock()
+	// Under the harness, buffered messages are moved to its inbox for the
+	// PostToolUse hook to deliver — one waiting there is just as pending.
+	return n > 0 || (s.harness != nil && s.harness.inboxPending())
 }
+
+func (s *agentSession) isTaskSubmitted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.taskSubmitted
+}
+
+func (s *agentSession) setTaskSubmitted() { s.mu.Lock(); s.taskSubmitted = true; s.mu.Unlock() }
 
 // takeExtraRuns returns (and clears) the runs claimed during the last turn.
 func (s *agentSession) takeExtraRuns() []string {
@@ -291,10 +307,16 @@ func newAgentSession(systemPrompt string) *agentSession {
 	if sys == "" {
 		sys = "You are a cloud operations assistant."
 	}
+	// The Claude Code harness brings its own tools and limits, so the notes
+	// about the built-in bash tool are swapped for harness ones (harness.go).
+	harnessed := harnessName() != ""
 	notes := []string{
 		"You are running inside an isolated, ephemeral Linux container. You have a `bash` tool to run shell commands here.",
-		"Today's date is " + time.Now().UTC().Format("Monday, January 2, 2006") + " (UTC).",
 	}
+	if harnessed {
+		notes = harnessNotes()
+	}
+	notes = append(notes, "Today's date is "+time.Now().UTC().Format("Monday, January 2, 2006")+" (UTC).")
 	for _, cli := range []string{"gcloud", "aws", "az"} {
 		if haveCLI(cli) {
 			notes = append(notes, "The `"+cli+"` CLI is installed and already authenticated via mounted credentials.")
@@ -307,18 +329,30 @@ func newAgentSession(systemPrompt string) *agentSession {
 	}
 	taskMode := taskTrigger() != ""
 	if taskMode {
-		notes = append(notes, taskNotes()...)
+		notes = append(notes, taskNotes(!harnessed)...)
 	} else {
+		if !harnessed {
+			notes = append(notes, bashLimitNote)
+		}
 		notes = append(notes, chatNotes()...)
+		if !harnessed {
+			notes = append(notes, readOnlyChatNote)
+		}
 	}
 	sys = sys + "\n\n" + strings.Join(notes, "\n")
 	return buildSession(sys, taskMode)
 }
 
+// bashLimitNote describes the built-in bash tool's limits (not the harness's).
+const bashLimitNote = "Bash commands are killed after 90 seconds and long output is truncated — use non-interactive flags, and narrow output with grep/head/--format instead of dumping everything."
+
+// readOnlyChatNote is the built-in loop's default caution. A harnessed coding
+// agent is there to change things, so it gets its own guidance instead.
+const readOnlyChatNote = "Prefer read-only commands. This is a chat thread — you may be asked follow-up questions."
+
 // chatNotes are the Slack-conversation persona notes (every non-task run).
 func chatNotes() []string {
 	return []string{
-		"Bash commands are killed after 90 seconds and long output is truncated — use non-interactive flags, and narrow output with grep/head/--format instead of dumping everything.",
 		"Before each slow or significant command, say in one short sentence what you're about to do. That narration is shown to the user as live progress while they wait.",
 		"You are chatting in Slack. Format replies as Slack mrkdwn: *single asterisks* for bold, _underscores_ for italic, `backticks` for code, ``` fenced blocks ``` for command output, and simple - bullets. NEVER use Markdown headers (#), **double asterisks**, or tables — they render as literal characters in Slack. Messages may arrive prefixed with the sender's Slack id (`<@U…>:`), and you can mention a user the same way.",
 		"You are ONE PARTICIPANT in a team conversation, not its owner. The humans in the thread also talk to EACH OTHER: if the latest message is addressed to another person, is two people coordinating between themselves, or otherwise needs nothing from you, reply with exactly " + noReply + " (nothing else — no formatting, no token-usage line) and no message will be posted.",
@@ -332,7 +366,6 @@ func chatNotes() []string {
 		"IMPORTANT: if you already requested a secret and the user now says they've added it / asks you to check, call `request_secret` AGAIN with the same name — that installs the value. Do NOT use bash to look for it; the value is only pulled into the container by request_secret.",
 		"You CAN run recurring work, even though this container is ephemeral: kube-claw has a scheduler that re-invokes you at a cron time. When a user asks for something \"every day / weekly / on a schedule,\" call `create_schedule` — do NOT say you're unable to run scheduled work. The schedule you create is DISABLED until a human approves it (they get a DM + a dashboard link), so tell the user it needs their approval before it starts. Each scheduled run is a FRESH invocation with no memory of this thread, so write the schedule's `prompt` self-contained. Use `list_schedules` to see or check on your schedules. (You can propose and inspect schedules, but you cannot enable or delete them — that's a human/admin action.)",
 		"When the user wants a document they can take OUT of Slack — a design doc to hand to a coding agent, a runbook, a spec — write it as full Markdown (headers/tables are fine there; the Slack-formatting rule applies only to chat replies) and call `publish_document`. It returns a time-bound share link. In your reply, always give the link, state plainly when it expires (the tool tells you), and mention that saying \"reshare\" here gets a fresh link. If the user asks to reshare a link, call `publish_document` again with that document's `artifact_id` — or, if you don't have the id (published before your pod started), pass the OLD share link from the thread as `share_url` (works even expired), or call `list_documents` to find the id by title. Published documents are stored durably and are ALWAYS recoverable one of these ways — never regenerate a published document from scratch, and never resend its content on a reshare.",
-		"Prefer read-only commands. This is a chat thread — you may be asked follow-up questions.",
 	}
 }
 
@@ -572,6 +605,9 @@ func (s *agentSession) loadHistory(ctx context.Context, sessionID string) {
 // turn runs one user message to a final answer, executing bash tool calls along
 // the way. History accumulates on the session for the next turn.
 func (s *agentSession) turn(ctx context.Context, userText string) (string, error) {
+	if s.harness != nil {
+		return s.harnessTurn(ctx, userText)
+	}
 	s.compactHistory()
 	s.messages = append(s.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(userText)))
 	s.turnInTokens, s.turnOutTokens = 0, 0
@@ -648,82 +684,7 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 					turn = append(turn, t)
 				}
 			case anthropic.ToolUseBlock:
-				raw := []byte(v.JSON.Input.Raw())
-				var result string
-				switch v.Name {
-				case "request_secret":
-					var in struct {
-						Name        string `json:"name"`
-						Description string `json:"description"`
-						Reason      string `json:"reason"`
-						EnvVar      string `json:"env_var"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					s.setStep("Requesting credential " + in.Name + "…")
-					result = s.requestSecret(tctx, in.Name, in.Description, in.Reason, in.EnvVar)
-				case "switch_model":
-					var in struct {
-						Model string `json:"model"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					result = s.switchModel(tctx, in.Model)
-				case "publish_document":
-					var in struct {
-						Title      string `json:"title"`
-						Markdown   string `json:"markdown"`
-						ArtifactID string `json:"artifact_id"`
-						ShareURL   string `json:"share_url"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					s.setStep("Publishing document \"" + in.Title + "\"…")
-					result = s.publishDocument(tctx, in.Title, in.Markdown, in.ArtifactID, in.ShareURL)
-				case "list_documents":
-					s.setStep("Listing published documents…")
-					result = s.listDocuments(tctx)
-				case "register_secret":
-					var in struct {
-						Name        string `json:"name"`
-						Description string `json:"description"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					s.setStep("Creating secret " + in.Name + "…")
-					result = s.registerSecret(tctx, in.Name, in.Description)
-				case "set_release_announce_channel":
-					var in struct {
-						Channel string `json:"channel"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					s.setStep("Updating the release announcement channel…")
-					result = s.setAnnounceChannel(tctx, in.Channel)
-				case "create_schedule":
-					var in struct {
-						Cron   string `json:"cron"`
-						Prompt string `json:"prompt"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					s.setStep("Proposing a schedule (" + in.Cron + " UTC)…")
-					result = s.createSchedule(tctx, in.Cron, in.Prompt)
-				case "list_schedules":
-					s.setStep("Listing schedules…")
-					result = s.listSchedules(tctx)
-				case "submit_result":
-					var in struct {
-						Output  json.RawMessage `json:"output"`
-						Outcome string          `json:"outcome"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					s.setStep("Submitting the result to Streams…")
-					result = s.submitResult(tctx, in.Output, in.Outcome)
-				default: // bash
-					var in struct {
-						Command string `json:"command"`
-					}
-					_ = json.Unmarshal(raw, &in)
-					// The running command is what the heartbeat reports — it's always
-					// current, unlike narration text (which may be a conclusion).
-					s.setStep("Running `" + firstLine([]byte(in.Command)) + "`…")
-					result = runBash(tctx, in.Command)
-				}
+				result := s.dispatchTool(tctx, v.Name, []byte(v.JSON.Input.Raw()))
 				toolResults = append(toolResults, anthropic.NewToolResultBlock(block.ID, result, false))
 			}
 		}
@@ -786,7 +747,7 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 		}
 		// A queue task that ends without recording a result gets ONE reminder;
 		// after that the controller settles it (retry or route to a human).
-		if s.taskMode && !s.taskSubmitted && !s.submitNudged {
+		if s.taskMode && !s.isTaskSubmitted() && !s.submitNudged {
 			s.submitNudged = true
 			s.messages = append(s.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(submitNudge)))
 			startWatcher()
@@ -799,17 +760,26 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 		return "", fmt.Errorf("agent produced no text answer")
 	}
 	// The agent judged the message wasn't for it — suppress the reply entirely
-	// (the sentinel is the whole answer; ignore any narration before it). The
-	// model sometimes decorates the sentinel — a mimicked usage footer (learned
-	// from replayed history), italics — so compare after stripping those, or the
-	// literal sentinel ends up posted to the thread.
-	if strings.Trim(strings.TrimSpace(stripUsageFooter(final[len(final)-1])), "*_` ") == noReply {
+	// (the sentinel is the whole answer; ignore any narration before it).
+	if isNoReply(final[len(final)-1]) {
 		return noReply, nil
 	}
-	// Tag every reply with the turn's token usage. The pod's first reply also
-	// carries the agent picked to service this thread and the model actually
-	// served (per the API response, not the requested constant) — those
-	// re-appearing mid-thread = pod restart.
+	return s.withUsageFooter(answer), nil
+}
+
+// isNoReply reports whether a final text is the NO_REPLY sentinel. The model
+// sometimes decorates the sentinel — a mimicked usage footer (learned from
+// replayed history), italics — so compare after stripping those, or the literal
+// sentinel ends up posted to the thread.
+func isNoReply(text string) bool {
+	return strings.Trim(strings.TrimSpace(stripUsageFooter(text)), "*_` ") == noReply
+}
+
+// withUsageFooter tags a reply with the turn's token usage. The pod's first
+// reply also carries the agent picked to service this thread and the model
+// actually served (per the API response, not the requested constant) — those
+// re-appearing mid-thread = pod restart.
+func (s *agentSession) withUsageFooter(answer string) string {
 	usage := fmt.Sprintf("tokens: %s in · %s out", fmtTokens(s.turnInTokens), fmtTokens(s.turnOutTokens))
 	if !s.modelTagged && s.servedModel != "" {
 		if s.agentName != "" {
@@ -821,7 +791,89 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 	} else {
 		answer += fmt.Sprintf("\n\n_%s_", usage)
 	}
-	return answer, nil
+	return answer
+}
+
+// dispatchTool runs one tool call by name and returns its result text. The
+// built-in loop calls it for every tool_use block; the Claude Code harness
+// reaches the same kube-claw tools through the local MCP endpoint (which never
+// offers bash — the harness has its own shell). An unknown name is bash, as it
+// always was here.
+func (s *agentSession) dispatchTool(ctx context.Context, name string, raw []byte) string {
+	switch name {
+	case "request_secret":
+		var in struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Reason      string `json:"reason"`
+			EnvVar      string `json:"env_var"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Requesting credential " + in.Name + "…")
+		return s.requestSecret(ctx, in.Name, in.Description, in.Reason, in.EnvVar)
+	case "switch_model":
+		var in struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		return s.switchModel(ctx, in.Model)
+	case "publish_document":
+		var in struct {
+			Title      string `json:"title"`
+			Markdown   string `json:"markdown"`
+			ArtifactID string `json:"artifact_id"`
+			ShareURL   string `json:"share_url"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Publishing document \"" + in.Title + "\"…")
+		return s.publishDocument(ctx, in.Title, in.Markdown, in.ArtifactID, in.ShareURL)
+	case "list_documents":
+		s.setStep("Listing published documents…")
+		return s.listDocuments(ctx)
+	case "register_secret":
+		var in struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Creating secret " + in.Name + "…")
+		return s.registerSecret(ctx, in.Name, in.Description)
+	case "set_release_announce_channel":
+		var in struct {
+			Channel string `json:"channel"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Updating the release announcement channel…")
+		return s.setAnnounceChannel(ctx, in.Channel)
+	case "create_schedule":
+		var in struct {
+			Cron   string `json:"cron"`
+			Prompt string `json:"prompt"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Proposing a schedule (" + in.Cron + " UTC)…")
+		return s.createSchedule(ctx, in.Cron, in.Prompt)
+	case "list_schedules":
+		s.setStep("Listing schedules…")
+		return s.listSchedules(ctx)
+	case "submit_result":
+		var in struct {
+			Output  json.RawMessage `json:"output"`
+			Outcome string          `json:"outcome"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Submitting the result to Streams…")
+		return s.submitResult(ctx, in.Output, in.Outcome)
+	default: // bash
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		// The running command is what the heartbeat reports — it's always
+		// current, unlike narration text (which may be a conclusion).
+		s.setStep("Running `" + firstLine([]byte(in.Command)) + "`…")
+		return runBash(ctx, in.Command)
+	}
 }
 
 // finishAbort closes out a turn cancelled by a user stop. The history may end
@@ -1149,7 +1201,7 @@ func (s *agentSession) requestSecret(ctx context.Context, name, description, rea
 		s.setStep("Waiting for access to *" + name + "*… (:warning: no Slack ping was sent)")
 	}
 	// Poll briefly in case it's approved/provided right away.
-	deadline := time.Now().Add(2 * time.Minute)
+	deadline := time.Now().Add(s.secretWait())
 	for time.Now().Before(deadline) {
 		if path, content, ok := s.fetchRequested(ctx, name); ok {
 			return s.install(ctx, name, path, content, envVar)
@@ -1183,6 +1235,16 @@ func (s *agentSession) requestSecret(ctx context.Context, name, description, rea
 	return fmt.Sprintf("Access to *%s* isn't granted yet — either an approver needs to approve the request, or the user needs to provide the value.%s", name, retry)
 }
 
+// secretWait is how long one request_secret call polls for the value. The
+// Claude Code harness reaches this tool over HTTP MCP, where a single request
+// is capped at 60s by the client — so it waits less and the model calls again.
+func (s *agentSession) secretWait() time.Duration {
+	if s.harness != nil {
+		return 45 * time.Second
+	}
+	return 2 * time.Minute
+}
+
 // mentions renders Slack ids as @-mentions ("<@U1>, <@U2>"); "someone" when
 // empty (defensive: an older controller that doesn't report who it pinged).
 func mentions(ids []string) string {
@@ -1209,6 +1271,11 @@ func (s *agentSession) install(ctx context.Context, name, path string, content [
 	if envVar != "" {
 		_ = os.Setenv(envVar, path)
 		extra = fmt.Sprintf(" $%s points to it.", envVar)
+		if s.harness != nil {
+			// The harness process is already running with its own copy of the
+			// environment; it picks the variable up when the next message starts it.
+			extra = fmt.Sprintf(" Use that path directly for now — $%s is set from your next message on.", envVar)
+		}
 	}
 	if envVar == "GOOGLE_APPLICATION_CREDENTIALS" && haveCLI("gcloud") {
 		actx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -1219,6 +1286,17 @@ func (s *agentSession) install(ctx context.Context, name, path string, content [
 		} else {
 			extra += " (gcloud activate-service-account said: " + firstLine(out) + ")"
 		}
+	}
+	return s.installedMessage(name, path, extra)
+}
+
+// installedMessage is what the model is told once a secret is in the pod.
+func (s *agentSession) installedMessage(name, path, extra string) string {
+	if s.harness != nil && codeHostSecret(name) {
+		// On the coding image git and the code-host CLIs find this credential by
+		// its name. Pointing the model at the file would only invite it to read
+		// the token, which the image's guard hook then blocks.
+		return fmt.Sprintf("Got it — *%s* is installed. git and the code-host CLIs now use it by themselves: do not read, print or pass the token. Run `claw-auth-status` to confirm, then retry your task.", name)
 	}
 	return fmt.Sprintf("Got it — *%s* is now installed at %s.%s Retry your task now.", name, path, extra)
 }
