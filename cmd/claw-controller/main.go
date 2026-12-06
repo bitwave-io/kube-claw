@@ -36,6 +36,7 @@ import (
 	"github.com/traego/kube-claw/internal/controller"
 	"github.com/traego/kube-claw/internal/identity"
 	"github.com/traego/kube-claw/internal/models"
+	"github.com/traego/kube-claw/internal/oidcissuer"
 	"github.com/traego/kube-claw/internal/providersync"
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/runengine"
@@ -61,6 +62,7 @@ func init() {
 func main() {
 	var dataDir, probeAddr, apiAddr, adminAddr, uiAddr, uiBaseURL, runnerImage, selfURL, anthropicSecret, defaultAgent, logFormat, cloudBaseImages string
 	var enableRouter bool
+	var oidcIssuerURL string
 	var artifactTTL, artifactMaxTTL time.Duration
 	flag.StringVar(&dataDir, "data-dir", "/var/lib/claw", "directory for the SQLite store")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe bind address")
@@ -68,6 +70,7 @@ func main() {
 	flag.StringVar(&adminAddr, "admin-bind-address", ":8444", "admin HTTP bind address (/ui + privileged /v1; NOT reachable by agent pods)")
 	flag.StringVar(&uiAddr, "ui-bind-address", ":8090", "secret-intake UI bind address (separate listener)")
 	flag.StringVar(&uiBaseURL, "ui-base-url", "http://localhost:8090", "public base URL of the intake UI (for returned links)")
+	flag.StringVar(&oidcIssuerURL, "oidc-issuer-url", "", "issuer URL (iss) for agent OIDC tokens; discovery is served at <issuer>/.well-known/* on the public listener. Empty = --ui-base-url")
 	flag.StringVar(&runnerImage, "runner-image", "kube-claw-runner:dev", "image used for agent run Jobs")
 	flag.StringVar(&selfURL, "self-url", "http://claw-controller.claw-system.svc:8443", "in-cluster URL run pods use to reach the controller")
 	flag.StringVar(&anthropicSecret, "anthropic-secret", "claw-anthropic-key", "K8s secret (key \"api-key\") injected into run pods for the agent loop")
@@ -240,6 +243,20 @@ func main() {
 	// Streams work-queue integration: binding service + dispatcher Runnable.
 	streamsSvc := &streams.Service{Store: st, Cipher: cipher, K8s: mgr.GetClient()}
 
+	// Agent OIDC issuer (DESIGN.md §28): federated credentials mint
+	// short-lived tokens that clouds trust in place of long-lived keys. A
+	// failure here only disables federation — never the controller.
+	if oidcIssuerURL == "" {
+		oidcIssuerURL = uiBaseURL
+	}
+	oidcIss, err := oidcissuer.New(context.Background(), st, cipher, oidcIssuerURL)
+	if err != nil {
+		log.Error(err, "oidc issuer disabled")
+		oidcIss = nil
+	} else {
+		log.Info("oidc issuer ready", "issuer", oidcIss.URL(), "keys", len(oidcIss.Keys()))
+	}
+
 	// The shared Server holds handlers + services for both listeners.
 	apiSrv := &apihttp.Server{
 		Addr:                  apiAddr,
@@ -262,6 +279,7 @@ func main() {
 		Upgrades:              upgradeOrNil(upgradeCoord),
 		Streams:               streamsSvc,
 		DefaultAgent:          defaultAgent,
+		OIDC:                  oidcIss,
 	}
 	// Agent-facing listener (runner callbacks; uncached reader so /v1/agents works
 	// without waiting on caches).
@@ -278,7 +296,14 @@ func main() {
 
 	// Public token-gated pages (secret intake + artifact share links) on a
 	// SEPARATE listener.
-	if err := mgr.Add(&apihttp.UIServer{Addr: uiAddr, Secrets: secSvc, Artifacts: artifactSvc}); err != nil {
+	// The Ingress sends all of "/" to this listener; it also fronts the console
+	// when the install exposes it (chart ui.ingress.adminUI → CLAW_PUBLIC_ADMIN_UI).
+	// An env var, not a flag: an older controller simply ignores it.
+	uiSrv := &apihttp.UIServer{Addr: uiAddr, Secrets: secSvc, Artifacts: artifactSvc, OIDC: oidcIss}
+	if os.Getenv("CLAW_PUBLIC_ADMIN_UI") == "true" {
+		uiSrv.Console = apiSrv.ConsoleHandler()
+	}
+	if err := mgr.Add(uiSrv); err != nil {
 		log.Error(err, "unable to add UI server")
 		os.Exit(1)
 	}

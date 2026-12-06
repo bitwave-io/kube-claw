@@ -532,15 +532,28 @@ func (s *agentSession) loadAvailableSecrets(ctx context.Context) {
 		return
 	}
 	var out struct {
-		Secrets []struct{ Name, Description string }
+		Secrets []struct{ Name, Description, Type string }
 	}
 	if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Secrets) == 0 {
 		return
 	}
 	var b strings.Builder
 	b.WriteString("\n\nCredentials already registered and available to you — call request_secret with the EXACT name to install and use one (if the value was already provided, it installs instantly with no user prompt):\n")
+	fed := false
 	for _, sc := range out.Secrets {
-		fmt.Fprintf(&b, "- %s: %s\n", sc.Name, sc.Description)
+		switch sc.Type {
+		case kindGCP:
+			fed = true
+			fmt.Fprintf(&b, "- %s [Google Cloud, keyless]: %s\n", sc.Name, sc.Description)
+		case "oidc-token":
+			fed = true
+			fmt.Fprintf(&b, "- %s [federated token]: %s\n", sc.Name, sc.Description)
+		default:
+			fmt.Fprintf(&b, "- %s: %s\n", sc.Name, sc.Description)
+		}
+	}
+	if fed {
+		b.WriteString("Credentials marked keyless/federated are short-lived tokens, not keys: prefer them over a key for the same cloud, leave env_var empty (they set their own env and sign gcloud in), and never ask the user to paste a key for them.\n")
 	}
 	s.sys += b.String()
 }
@@ -1161,8 +1174,8 @@ func (s *agentSession) requestSecret(ctx context.Context, name, description, rea
 	}
 	// Retrieve-first: if access is already granted + the value is present, install
 	// it immediately. (Makes re-calling to "fetch" idempotent.)
-	if path, content, ok := s.fetchRequested(ctx, name); ok {
-		return s.install(ctx, name, path, content, envVar)
+	if f, ok := s.fetchRequested(ctx, name); ok {
+		return s.install(ctx, name, f, envVar)
 	}
 	// Otherwise ask the controller: it provisions (DMs a link) or opens an access
 	// request to the secret's approvers, depending on whether it exists/is granted.
@@ -1203,8 +1216,8 @@ func (s *agentSession) requestSecret(ctx context.Context, name, description, rea
 	// Poll briefly in case it's approved/provided right away.
 	deadline := time.Now().Add(s.secretWait())
 	for time.Now().Before(deadline) {
-		if path, content, ok := s.fetchRequested(ctx, name); ok {
-			return s.install(ctx, name, path, content, envVar)
+		if f, ok := s.fetchRequested(ctx, name); ok {
+			return s.install(ctx, name, f, envVar)
 		}
 		// A new message outranks the wait: stop early so the model sees it now
 		// instead of after the full poll (it may cancel this whole task).
@@ -1260,7 +1273,11 @@ func mentions(ids []string) string {
 
 // install writes a fetched secret into the pod and wires it up for the request's
 // tooling (generic env var; gcloud activation only for a GCP key).
-func (s *agentSession) install(ctx context.Context, name, path string, content []byte, envVar string) string {
+func (s *agentSession) install(ctx context.Context, name string, f fetchedSecret, envVar string) string {
+	if f.Kind != "" {
+		return s.installFederated(ctx, name, f)
+	}
+	path, content := f.Path, f.value
 	if err := os.MkdirAll("/var/run/claw/secrets", 0o700); err != nil {
 		return "Received the secret but couldn't prepare the secrets dir: " + err.Error()
 	}
@@ -1509,26 +1526,33 @@ func readAPIError(resp *http.Response) string {
 	return "controller returned " + resp.Status
 }
 
-// fetchRequested returns (path, decoded value, true) once the secret is provided.
-func (s *agentSession) fetchRequested(ctx context.Context, name string) (string, []byte, bool) {
+// fetchRequested returns the requested secret once it is granted + provided:
+// an ordinary value (decoded into f.value) or a federated credential (f.Kind).
+func (s *agentSession) fetchRequested(ctx context.Context, name string) (fetchedSecret, bool) {
+	var f fetchedSecret
 	url := fmt.Sprintf("%s/v1/runs/%s/requested-secret?name=%s", s.controllerURL, s.currentRunID(), name)
 	resp, err := authedDo(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", nil, false
+		return f, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", nil, false // 204 = not provided yet
+		return f, false // 204 = not provided yet
 	}
-	var out struct{ Path, Content string }
-	if json.NewDecoder(resp.Body).Decode(&out) != nil {
-		return "", nil, false
+	if json.NewDecoder(resp.Body).Decode(&f) != nil {
+		return f, false
 	}
-	val, err := base64.StdEncoding.DecodeString(out.Content)
-	if err != nil {
-		return "", nil, false
+	if f.Content != "" {
+		val, err := base64.StdEncoding.DecodeString(f.Content)
+		if err != nil {
+			return f, false
+		}
+		f.value = val
 	}
-	return out.Path, val, true
+	if f.Kind != "" {
+		return f, f.Token != "" && f.TokenPath != ""
+	}
+	return f, len(f.value) > 0 || f.Content == ""
 }
 
 // runBash executes one shell command in the writable /workspace, with a timeout

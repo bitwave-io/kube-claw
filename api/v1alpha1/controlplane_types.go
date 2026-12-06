@@ -173,6 +173,11 @@ type ControllerConfig struct {
 	// +optional
 	UIBaseURL string `json:"uiBaseURL,omitempty"`
 
+	// PublicAdminUI serves the admin console on the public listener too (the
+	// one the Ingress routes "/" to). Set from the chart's ui.ingress.adminUI.
+	// +optional
+	PublicAdminUI bool `json:"publicAdminUI,omitempty"`
+
 	// AdminSecretName holds the admin dashboard basic-auth password.
 	// +kubebuilder:default="claw-admin"
 	// +optional

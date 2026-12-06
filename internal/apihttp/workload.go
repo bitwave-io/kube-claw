@@ -14,6 +14,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/oidcissuer"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
 )
@@ -216,6 +217,13 @@ type materializeSecret struct {
 	Mode        string            `json:"mode"`
 	Env         map[string]string `json:"env"`
 	Content     string            `json:"content"` // base64 of plaintext
+	// Federated credentials (DESIGN.md §28) also carry a minted token the
+	// bootstrap writes to TokenPath; the runner keeps it fresh. Kind is the
+	// secret type ("" for an ordinary secret).
+	Kind           string `json:"kind,omitempty"`
+	TokenPath      string `json:"tokenPath,omitempty"`
+	Token          string `json:"token,omitempty"`
+	TokenExpiresAt int64  `json:"tokenExpiresAt,omitempty"`
 }
 
 // materialize returns the approved, decrypted secret payloads for a run. Authn
@@ -268,18 +276,43 @@ func (s *Server) materialize(w http.ResponseWriter, r *http.Request) {
 		if !granted[sref.Name] {
 			continue // grant revoked/no-longer-valid since the token was issued
 		}
+		var sec store.Secret
+		_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
+			if got, e := tx.GetSecret(agent.Namespace, sref.Name); e == nil {
+				sec = got
+			}
+			return nil
+		})
+		desc := sec.Description
+		if oidcissuer.IsFederated(sec.Type) {
+			grant, ok := s.validGrant(r.Context(), run, sec)
+			if !ok {
+				continue
+			}
+			p, err := s.federatedFor(r.Context(), run, sec, grant)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "materialize "+sref.Name+": "+err.Error())
+				return
+			}
+			env := map[string]string{}
+			for k, v := range sref.Delivery.Env {
+				env[k] = v
+			}
+			for k, v := range p.Env {
+				env[k] = v // the federated layout wins: it knows where the files are
+			}
+			out = append(out, materializeSecret{
+				Name: sref.Name, Description: desc, Path: p.ConfigPath, Mode: "0400", Env: env, Content: p.Config,
+				Kind: p.Kind, TokenPath: p.TokenPath, Token: p.Token, TokenExpiresAt: p.ExpiresAt,
+			})
+			s.auditMint(r.Context(), runID, sec, p, "materialize")
+			continue
+		}
 		val, err := s.Secrets.GetValue(r.Context(), agent.Namespace, sref.Name)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "materialize "+sref.Name)
 			return
 		}
-		var desc string
-		_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
-			if sec, e := tx.GetSecret(agent.Namespace, sref.Name); e == nil {
-				desc = sec.Description
-			}
-			return nil
-		})
 		out = append(out, materializeSecret{
 			Name: sref.Name, Description: desc, Path: sref.Delivery.Path, Mode: sref.Delivery.Mode,
 			Env: sref.Delivery.Env, Content: base64.StdEncoding.EncodeToString(val),

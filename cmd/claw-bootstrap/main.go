@@ -54,8 +54,13 @@ func main() {
 		"CLAW_REFRESH_TOKEN="+lr.RefreshToken,
 		"CLAW_TOKEN_EXPIRES_AT="+strconv.FormatInt(lr.ExpiresAt, 10),
 	)
+	// Kind/TokenPath mark a federated credential (DESIGN.md §28): the runner
+	// reads them to keep the token file fresh for the life of the pod.
 	type manifestEntry struct {
 		Name, Description, Path string
+		Kind                    string `json:",omitempty"`
+		TokenPath               string `json:",omitempty"`
+		TokenExpiresAt          int64  `json:",omitempty"`
 	}
 	var manifest []manifestEntry
 	for _, m := range mats {
@@ -65,7 +70,8 @@ func main() {
 		for k, v := range m.Env {
 			env = append(env, k+"="+v)
 		}
-		manifest = append(manifest, manifestEntry{Name: m.Name, Description: m.Description, Path: m.Path})
+		manifest = append(manifest, manifestEntry{Name: m.Name, Description: m.Description, Path: m.Path,
+			Kind: m.Kind, TokenPath: m.TokenPath, TokenExpiresAt: m.TokenExpiresAt})
 	}
 	// Write a non-sensitive manifest (names + descriptions + paths, NO values) so
 	// the runner / agent loop knows what each materialized secret is for.
@@ -112,6 +118,12 @@ type matSecret struct {
 	Mode        string            `json:"mode"`
 	Env         map[string]string `json:"env"`
 	Content     string            `json:"content"`
+	// Federated credentials: a minted token to write alongside (or instead of)
+	// the content. Kind "" = an ordinary secret.
+	Kind           string `json:"kind"`
+	TokenPath      string `json:"tokenPath"`
+	Token          string `json:"token"`
+	TokenExpiresAt int64  `json:"tokenExpiresAt"`
 }
 
 type loginResult struct {
@@ -143,6 +155,15 @@ func materialize(ctrl, runID, clawTok string) ([]matSecret, error) {
 }
 
 func writeSecret(m matSecret, dir string) error {
+	if m.Token != "" {
+		if err := writeInDir(m.TokenPath, []byte(m.Token), 0o400, dir); err != nil {
+			return fmt.Errorf("token: %w", err)
+		}
+	}
+	// A bare-token federated credential (oidc-token) has no content file.
+	if m.Kind != "" && m.Content == "" {
+		return nil
+	}
 	data, err := base64.StdEncoding.DecodeString(m.Content)
 	if err != nil {
 		return err
@@ -150,6 +171,20 @@ func writeSecret(m matSecret, dir string) error {
 	path := m.Path
 	if path == "" {
 		path = filepath.Join(dir, m.Name)
+	}
+	mode := os.FileMode(0o400)
+	if m.Mode != "" {
+		if parsed, err := strconv.ParseUint(m.Mode, 8, 32); err == nil {
+			mode = os.FileMode(parsed)
+		}
+	}
+	return writeInDir(path, data, mode, dir)
+}
+
+// writeInDir writes a file that must live inside the secrets dir.
+func writeInDir(path string, data []byte, mode os.FileMode, dir string) error {
+	if path == "" {
+		return fmt.Errorf("empty path")
 	}
 	// Constrain to the secrets dir so a bad delivery.path can't write a secret
 	// outside the tmpfs (and thus outside the wipe-on-exit scope).
@@ -161,12 +196,6 @@ func writeSecret(m matSecret, dir string) error {
 	path = clean
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
-	}
-	mode := os.FileMode(0o400)
-	if m.Mode != "" {
-		if parsed, err := strconv.ParseUint(m.Mode, 8, 32); err == nil {
-			mode = os.FileMode(parsed)
-		}
 	}
 	return os.WriteFile(path, data, mode)
 }

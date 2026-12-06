@@ -9,7 +9,7 @@ metadata:
   annotations:
     # Per-port health checks (BackendConfig) for the GKE Ingress LB: the ui port
     # checks /ui/secret-intake/*, the admin port checks /admin/healthz — instead of "/".
-    cloud.google.com/backend-config: '{"ports": {"ui": "claw-ui-bc"{{ if .Values.ui.ingress.adminUI }}, "admin": "claw-admin-bc"{{ end }}}}'
+    cloud.google.com/backend-config: '{"ports": {"ui": "claw-ui-bc"}}'
   {{- end }}
   {{- end }}
 spec:

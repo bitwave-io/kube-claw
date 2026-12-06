@@ -46,6 +46,7 @@ Deferred work captured during the v0.2 eng review (2026-06-20). Not MVP-blocking
 - **Depends on:** intake UI (§8.3), possibly the identity provider (§9).
 
 ## T-7 — External identity providers
+- **Status (outbound half done):** kube-claw now *issues* OIDC tokens for agents (DESIGN.md §28, workload identity federation to GCP/AWS/etc.). Still open: *accepting* external identities (OIDC/SPIFFE/cloud IAM) at `/login`.
 - **What:** Implement OIDC / SPIFFE / cloud-IAM `IdentityProvider`s behind the §9 interface (MVP ships only the Kubernetes SA provider).
 - **Why:** Lets agents authenticate against external auth sources.
 - **Pros:** First-class pluggable identity realized.

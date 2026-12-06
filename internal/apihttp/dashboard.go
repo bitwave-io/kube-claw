@@ -41,7 +41,7 @@ func (s *Server) secretsPage(w http.ResponseWriter, r *http.Request) {
 		secs = got
 		return e
 	})
-	body := `{{define "actions"}}<div class=page-actions><a class="btn btn-secondary btn-sm" href=/ui/code-hosts>{{icon "info"}}GitLab &amp; GitHub tokens</a></div>{{end}}
+	body := `{{define "actions"}}<div class=page-actions><a class="btn btn-secondary btn-sm" href=/ui/federation>{{icon "key"}}Cloud federation (OIDC)</a> <a class="btn btn-secondary btn-sm" href=/ui/code-hosts>{{icon "info"}}GitLab &amp; GitHub tokens</a></div>{{end}}
 <p class=lede>Values are write-only: you can rotate a secret (provide a new value via a one-time link) but never view it.</p>
 <div class=table-wrap><table>
 <thead><tr><th>Name</th><th>Namespace</th><th>Type</th><th>Description</th><th>Approvers</th><th>Created</th><th></th></tr></thead>
@@ -52,9 +52,9 @@ func (s *Server) secretsPage(w http.ResponseWriter, r *http.Request) {
 <td>{{range .Granters}}<code>{{.}}</code> {{else}}<span class=faint>—</span>{{end}}</td>
 <td class=nowrap>{{template "ts" .CreatedAt}}</td>
 <td class=actions><div class=cell-actions>
-<form method=post action=/ui/secrets/rotate>
+{{if or (eq .Type "gcp-wif") (eq .Type "oidc-token")}}<a class="btn btn-secondary btn-sm" href="/ui/federation?edit={{.Name}}&namespace={{.Namespace}}#form">Edit</a>{{else}}<form method=post action=/ui/secrets/rotate>
 <input type=hidden name=namespace value="{{.Namespace}}"><input type=hidden name=name value="{{.Name}}">
-<button class="btn-secondary btn-sm">Rotate</button></form>
+<button class="btn-secondary btn-sm">Rotate</button></form>{{end}}
 <form method=post action=/ui/secrets/delete onsubmit="return confirm('Delete secret {{.Name}}? This removes its value, grants, and history and cannot be undone.')">
 <input type=hidden name=namespace value="{{.Namespace}}"><input type=hidden name=name value="{{.Name}}">
 <button class="btn-danger btn-sm">Delete</button></form>

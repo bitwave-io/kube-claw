@@ -29,23 +29,13 @@ spec:
     requestPath: {{ $hcPath | quote }}
     port: {{ .Values.service.uiPort }}
 ---
-# Health check for the admin-UI backend (the admin listener serves /admin/healthz).
-apiVersion: cloud.google.com/v1
-kind: BackendConfig
-metadata:
-  name: claw-admin-bc
-  labels:
-    app.kubernetes.io/name: claw-controller
-spec:
-  healthCheck:
-    type: HTTP
-    requestPath: /admin/healthz
-    port: {{ .Values.service.adminPort }}
----
 {{- end }}
-# Token-gated public pages only (DESIGN.md §8.3): /ui/secret-intake/* and the
-# /d/* artifact share links — never /v1/*. Both are served by a separate
-# listener in the controller.
+# One rule: everything goes to the controller's PUBLIC listener, which decides
+# what is public — token-gated intake (/ui/secret-intake/*) and share links
+# (/d/*), the OIDC issuer's public keys (/.well-known/*), and, when adminUI is
+# on, the sign-in-gated console (/ui, /admin/auth, the bare host). Privileged
+# /v1/* is served only on the admin/agent listeners, which this Ingress never
+# reaches. A new public endpoint is a code change, not a chart change.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -76,50 +66,11 @@ spec:
     - host: {{ .Values.ui.ingress.host | quote }}
       http:
         paths:
-          # Public, one-time-token-gated intake UI (separate listener).
-          - path: /ui/secret-intake
-            pathType: Prefix
-            backend:
-              service:
-                name: claw-controller
-                port:
-                  number: {{ .Values.service.uiPort }}
-          # Time-bound artifact share links (same token-gated listener).
-          - path: /d
-            pathType: Prefix
-            backend:
-              service:
-                name: claw-controller
-                port:
-                  number: {{ .Values.service.uiPort }}
-          {{- if .Values.ui.ingress.adminUI }}
-          # Admin dashboard (OIDC or basic-auth gated). Longest-prefix routing
-          # sends /ui/secret-intake to the UI listener above and everything else
-          # under /ui to the ADMIN listener. /admin/auth/* carries the OIDC
-          # login/callback. Privileged /v1/* is NOT exposed publicly.
-          - path: /ui
-            pathType: Prefix
-            backend:
-              service:
-                name: claw-controller
-                port:
-                  number: {{ .Values.service.adminPort }}
-          - path: /admin/auth
-            pathType: Prefix
-            backend:
-              service:
-                name: claw-controller
-                port:
-                  number: {{ .Values.service.adminPort }}
-          # Bare host: the admin listener redirects exactly "/" to /ui. Exact,
-          # not Prefix — a "/" Prefix would publicly expose the whole admin
-          # listener (privileged /v1/*) as the catch-all.
           - path: /
-            pathType: Exact
+            pathType: Prefix
             backend:
               service:
                 name: claw-controller
                 port:
-                  number: {{ .Values.service.adminPort }}
-          {{- end }}
+                  number: {{ .Values.service.uiPort }}
 {{- end }}

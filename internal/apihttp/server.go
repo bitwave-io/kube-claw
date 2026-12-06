@@ -35,6 +35,7 @@ import (
 	"github.com/traego/kube-claw/internal/connector"
 	"github.com/traego/kube-claw/internal/identity"
 	"github.com/traego/kube-claw/internal/models"
+	"github.com/traego/kube-claw/internal/oidcissuer"
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
@@ -75,6 +76,9 @@ type Server struct {
 	Upgrades UpgradeAPI
 	// Streams is the work-queue integration (bindings + dispatcher; nil = off).
 	Streams *streams.Service
+	// OIDC is the kube-claw token issuer for workload identity federation
+	// (DESIGN.md §28). nil = federated credentials are unavailable.
+	OIDC *oidcissuer.Issuer
 	// DefaultAgent is the agent Slack falls back to (channel onboarding, DMs the
 	// router can't place). It can't be disabled — that would silently drop those
 	// messages. Empty = no guard.
@@ -122,6 +126,11 @@ type AdminServer struct {
 // NeedLeaderElection lets the admin API run on every replica.
 func (a *AdminServer) NeedLeaderElection() bool { return false }
 
+// ConsoleHandler is the admin console handler (the admin listener's routes,
+// behind the same admin authentication), for the public listener to delegate
+// /ui, /admin/auth and the bare host to (UIServer.Console).
+func (s *Server) ConsoleHandler() http.Handler { return s.adminHandler() }
+
 // Start runs the admin listener until ctx is cancelled.
 func (a *AdminServer) Start(ctx context.Context) error {
 	return serveHTTP(ctx, a.Addr, "apihttp-admin", a.adminHandler())
@@ -151,6 +160,7 @@ func (s *Server) agentHandler() http.Handler {
 	mux.HandleFunc("GET /v1/runs/{id}/available-secrets", s.availableSecrets)
 	mux.HandleFunc("POST /v1/runs/{id}/request-secret", s.requestSecret)
 	mux.HandleFunc("GET /v1/runs/{id}/requested-secret", s.requestedSecret)
+	mux.HandleFunc("POST /v1/runs/{id}/oidc-token", s.oidcToken)
 	mux.HandleFunc("POST /v1/runs/{id}/request-schedule", s.requestSchedule)
 	mux.HandleFunc("GET /v1/runs/{id}/schedules", s.runSchedules)
 	mux.HandleFunc("GET /v1/runs/{id}/model", s.runModel)
@@ -291,6 +301,10 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /ui/secrets/rotate", s.rotateSecret)
 	mux.HandleFunc("POST /ui/secrets/delete", s.deleteSecret)
 	mux.HandleFunc("GET /ui/code-hosts", s.codeHostsPage)
+	mux.HandleFunc("GET /ui/federation", s.federationPage)
+	mux.HandleFunc("POST /ui/federation", s.federationSave)
+	mux.HandleFunc("POST /ui/federation/rotate", s.federationRotate)
+	mux.HandleFunc("GET /ui/federation/jwks.json", s.federationJWKS)
 	mux.HandleFunc("GET /ui/requests", s.requestsPage)
 	mux.HandleFunc("POST /ui/requests/approve", s.uiApproveRequest)
 	mux.HandleFunc("POST /ui/requests/deny", s.uiDenyRequest)
@@ -1075,6 +1089,19 @@ func (s *Server) putSecretVersion(w http.ResponseWriter, r *http.Request) {
 	if len(value) == 0 {
 		writeErr(w, http.StatusBadRequest, "empty value")
 		return
+	}
+	// A federated credential's value is its config: reject a bad one now
+	// rather than at the agent's first token mint.
+	var sec store.Secret
+	_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
+		sec, _ = tx.GetSecret(ns, name)
+		return nil
+	})
+	if oidcissuer.IsFederated(sec.Type) {
+		if _, err := oidcissuer.ParseConfig(sec.Type, value); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if err := s.Secrets.PutValue(r.Context(), ns, name, value, "cli"); errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "secret not found")
