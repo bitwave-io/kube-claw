@@ -78,6 +78,9 @@ func BuildStatefulSet(cp *clawv1alpha1.ControlPlane, des Desired) *appsv1.Statef
 	if c.AdminAllowInsecure {
 		env = append(env, corev1.EnvVar{Name: "CLAW_ADMIN_ALLOW_INSECURE", Value: "true"})
 	}
+	if c.PublicAdminUI {
+		env = append(env, corev1.EnvVar{Name: "CLAW_PUBLIC_ADMIN_UI", Value: "true"})
+	}
 	// Admin session-cookie signing key (optional): a stable key keeps sign-in
 	// sessions alive across controller restarts. Absent = random per process.
 	// OIDC itself is configured at runtime from the admin UI (stored in the DB).

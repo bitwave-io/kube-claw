@@ -13,6 +13,7 @@ import (
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
 	"github.com/traego/kube-claw/internal/approvals"
+	"github.com/traego/kube-claw/internal/oidcissuer"
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
@@ -86,6 +87,7 @@ func (s *Server) availableSecrets(w http.ResponseWriter, r *http.Request) {
 	type sec struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
+		Type        string `json:"type,omitempty"` // gcp-wif / oidc-token = federated (no key; tokens)
 	}
 	out := []sec{}
 	_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
@@ -95,7 +97,7 @@ func (s *Server) availableSecrets(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, x := range all {
 			if x.Namespace == run.AgentNamespace {
-				out = append(out, sec{Name: x.Name, Description: x.Description})
+				out = append(out, sec{Name: x.Name, Description: x.Description, Type: x.Type})
 			}
 		}
 		return nil
@@ -345,18 +347,36 @@ func (s *Server) requestedSecret(w http.ResponseWriter, r *http.Request) {
 	digest, specHash := s.agentBinding(r.Context(), ns, agentName)
 
 	granted := false
+	var sec store.Secret
+	var grant store.Grant
 	_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
-		sec, e := tx.GetSecret(ns, name)
+		got, e := tx.GetSecret(ns, name)
 		if e != nil {
 			return nil
 		}
-		if _, ge := tx.FindValidGrant(ns, agentName, sec.ID, digest, specHash, approvals.OnDemandDeliveryHash); ge == nil {
-			granted = true
+		sec = got
+		if g, ge := tx.FindValidGrant(ns, agentName, sec.ID, digest, specHash, approvals.OnDemandDeliveryHash); ge == nil {
+			granted, grant = true, g
 		}
 		return nil
 	})
 	if !granted {
 		w.WriteHeader(http.StatusNoContent) // not granted yet — caller polls
+		return
+	}
+	// Federated credential: deliver a minted token + credential config instead
+	// of a stored value (DESIGN.md §28).
+	if oidcissuer.IsFederated(sec.Type) {
+		p, err := s.federatedFor(r.Context(), run, sec, grant)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.auditMint(r.Context(), runID, sec, p, "ondemand")
+		writeJSON(w, http.StatusOK, struct {
+			Name string `json:"name"`
+			federatedPayload
+		}{name, p})
 		return
 	}
 	val, err := s.Secrets.GetValue(r.Context(), ns, name)

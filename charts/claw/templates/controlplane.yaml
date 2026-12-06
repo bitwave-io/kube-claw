@@ -30,6 +30,9 @@ spec:
     logFormat: {{ .Values.controller.logFormat }}
     selfURL: {{ .Values.controller.selfURL }}
     uiBaseURL: {{ .Values.controller.uiBaseURL }}
+    # The Ingress routes all of "/" to the public listener; this tells the
+    # controller whether that listener also fronts the console.
+    publicAdminUI: {{ and .Values.ui.ingress.enabled .Values.ui.ingress.adminUI | default false }}
     adminSecretName: {{ .Values.controller.adminSecretName }}
     adminAllowInsecure: {{ .Values.controller.adminAllowInsecure }}
     restrictAgentEgress: {{ .Values.controller.restrictAgentEgress }}

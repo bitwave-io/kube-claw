@@ -98,6 +98,11 @@ spec:
                     - console
                     - json
                     type: string
+                  publicAdminUI:
+                    description: |-
+                      PublicAdminUI serves the admin console on the public listener too (the
+                      one the Ingress routes "/" to). Set from the chart's ui.ingress.adminUI.
+                    type: boolean
                   replicas:
                     default: 1
                     format: int32

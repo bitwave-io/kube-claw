@@ -29,6 +29,29 @@ func (t *tx) CreateSecret(s store.Secret) error {
 	return nil
 }
 
+// UpdateSecretMeta replaces a secret's description and granter set.
+func (t *tx) UpdateSecretMeta(namespace, name, description string, granters []string) error {
+	var id string
+	if err := t.tx.QueryRow(`SELECT id FROM secrets WHERE namespace=? AND name=?`, namespace, name).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		return err
+	}
+	if _, err := t.tx.Exec(`UPDATE secrets SET description=? WHERE id=?`, description, id); err != nil {
+		return fmt.Errorf("update secret: %w", err)
+	}
+	if _, err := t.tx.Exec(`DELETE FROM secret_granters WHERE secret_id=?`, id); err != nil {
+		return fmt.Errorf("clear granters: %w", err)
+	}
+	for _, g := range granters {
+		if _, err := t.tx.Exec(`INSERT INTO secret_granters (secret_id, principal) VALUES (?,?)`, id, g); err != nil {
+			return fmt.Errorf("add granter: %w", err)
+		}
+	}
+	return nil
+}
+
 // GetSecret returns secret metadata (with granters) by namespace/name.
 func (t *tx) GetSecret(namespace, name string) (store.Secret, error) {
 	var s store.Secret

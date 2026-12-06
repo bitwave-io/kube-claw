@@ -30,18 +30,14 @@ spec:
         - protocol: TCP
           port: {{ .Values.service.uiPort }}
     # Admin surface (/ui dashboard + privileged /v1): reachable ONLY from the
-    # controller's own namespace (CLI via port-forward, in-namespace ops) and the
-    # GKE LB ranges (when the admin Ingress is enabled). Deliberately EXCLUDES
-    # claw-agents — an agent pod must not be able to reach admin routes at the
-    # network layer, complementing the L7 authenticator (Finding #1).
+    # controller's own namespace (CLI via port-forward, in-namespace ops).
+    # Deliberately EXCLUDES claw-agents (Finding #1) and the load balancer: the
+    # Ingress reaches the console through the public listener, which never
+    # serves /v1, so privileged routes are not reachable from outside at all.
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
-        - ipBlock:
-            cidr: 130.211.0.0/22
-        - ipBlock:
-            cidr: 35.191.0.0/16
       ports:
         - protocol: TCP
           port: {{ .Values.service.adminPort }}

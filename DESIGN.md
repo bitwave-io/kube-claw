@@ -352,7 +352,7 @@ these controls are load-bearing (and tested, §18.x):
 
 - Token: 256-bit CSPRNG, stored as hash only, single-use, 15m TTL.
 - The public page is served by a **separate net listener / mux** with zero `/v1/*` routes registered — defense beyond the Ingress rule, so a routing fat-finger cannot reach the internal API.
-- The Ingress exposes **only** `/ui/secret-intake/*` — never `/v1/*` or any other path.
+- The Ingress routes `/` to that public listener only — never to the admin or agent listeners, so `/v1/*` is unreachable from outside. What the public listener serves (intake, share links, `/.well-known`, the sign-in-gated console when exposed) is decided in code (§28).
 - Rate-limit the endpoint; generic 404 for invalid/expired/consumed tokens (no oracle).
 - TLS required; CSRF on the form POST; the value never appears in logs or error bodies.
 - The submitter is **unauthenticated**: the one-time token guards *who can write*, not *what value or who submits* — an attacker with the link could submit their own credential. Mitigation (deferred): bind the link to a verified granter.
@@ -1403,6 +1403,55 @@ secret grants are bound to.
 - Per-agent protected-branch lists (today: `CLAW_PROTECTED_BRANCHES` in a
   derived image).
 - A sizing editor in the console (annotations are set with `kubectl`).
+
+## 28. Workload identity federation (kube-claw as an OIDC issuer)
+
+**Problem.** Cloud access today means pasting a long-lived key (a GCP service-
+account JSON) into the secret authority. The grant gates *delivery*, but once a
+key is in a pod it is valid anywhere until someone rotates it.
+
+**Shape.** The controller is an OIDC issuer. Agents get short-lived tokens that
+clouds trust in place of keys, still gated by the §8 grant flow. User guide:
+`docs/oidc-federation.md`.
+
+- **Keyring.** One RS256 (2048-bit) key generated on first start, persisted in
+  `settings` (`oidc.signing_keys`) AEAD-encrypted with the master cipher (AD
+  `claw-oidc-signing-keys`) so restarts don't break verifiers. Rotation adds a
+  key; the newest 3 stay published. Package `internal/oidcissuer`.
+- **Publication.** Issuer = `--oidc-issuer-url`, default `--ui-base-url`.
+  `<issuer>/.well-known/openid-configuration` + `/jwks.json` on the public UI
+  listener (public keys only). Private installs upload the JWKS to the relying
+  party instead (GCP `--jwk-json-path`).
+- **Routing.** The Ingress is a single `/` rule to the public listener, which
+  owns what is public: intake, share links, `/.well-known`, and — when the chart
+  sets `ui.ingress.adminUI` (→ ControlPlane `publicAdminUI` → env
+  `CLAW_PUBLIC_ADMIN_UI`) — the sign-in-gated console (`/ui`, `/admin/auth`,
+  bare host), delegated in-process to the admin handler. `/v1/*` is never on the
+  public listener, and the admin port is no longer reachable from the load
+  balancer. New public endpoints are code changes, not chart changes.
+- **Tokens.** `sub = agent:<ns>:<agent>` (colons, not `/`, so it fits a GCP
+  `principal://…/subject/` path); single `aud`; TTL 10m, capped at 15m; claims
+  `agent`, `agent_namespace`, `run_id`, `image_digest`, `credential`,
+  `approved_by`, `requested_by`.
+- **Federated credentials** are secrets of type `gcp-wif` or `oidc-token` whose
+  value is config (GCP provider + optional SA to impersonate; or audience + env).
+  They are requested, approved and granted exactly like secrets. On delivery
+  (`materialize` for spec-declared, `requested-secret` for on-demand) the pod
+  receives a minted token + (GCP) an `external_account` credential file instead
+  of a stored value. The runner rewrites the token file before expiry via
+  `POST /v1/runs/{id}/oidc-token`, which re-checks the live grant every time.
+- **Trust rules.** Pod-reachable paths only ever call `MintAgent`: the subject
+  comes from the run, the audience from admin config, and minting requires a
+  live grant. The generic `Mint(ctx, sub, aud, extra, ttl)` (e.g.
+  `sub = system:controller` for Streams sync) is in-controller only.
+
+**Honest bounds.** Revocation stops minting immediately; a cloud access token
+already exchanged lives out its lifetime (≤1h on GCP). Config edits apply to
+existing grants without re-approval. The issuer hostname and the master key are
+now trust anchors for every relying party.
+
+**Not built.** GitLab (no inbound federation in GitLab yet); KMS-backed signing
+keys; per-credential TTLs; a CLI for rotation (console only).
 
 ---
 

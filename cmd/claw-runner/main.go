@@ -34,6 +34,9 @@ func main() {
 	// to the stub — otherwise a provider-only install would silently never run its
 	// configured model.
 	sess := newAgentSession(os.Getenv("CLAW_SYSTEM_PROMPT"))
+	// Keep any federated-credential tokens the bootstrap wrote fresh for the
+	// life of the pod (DESIGN.md §28).
+	trackManifestFederated(context.Background())
 	// An image built around an external coding harness (images/coding sets
 	// CLAW_HARNESS=claude-code) runs its turns with that instead of the built-in
 	// loop. If the harness can't start, say so in the thread and fail the pod —

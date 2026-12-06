@@ -114,6 +114,10 @@ router dispatches to them automatically.
   with Google Tink (AES-256-GCM envelope; KMS-swappable), released to a workload
   only after a **durable grant** bound to the image digest + agent spec, with a
   hash-chained audit log. The agent gets a file path, never the value in-context.
+- **Keyless cloud access.** kube-claw is an OIDC issuer: an approved agent gets
+  10-minute tokens that GCP Workload Identity Federation (or AWS/Azure/Vault)
+  trusts, instead of a service-account key. See
+  [`docs/oidc-federation.md`](docs/oidc-federation.md).
 - **Credential collection on demand.** When an agent discovers it needs a key it
   doesn't have, it calls `request_secret` → the user gets a **one-time intake link**
   in Slack → pastes the value → it's materialized straight into the pod's tmpfs.

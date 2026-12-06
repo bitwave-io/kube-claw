@@ -12,6 +12,7 @@ import (
 
 	"github.com/traego/kube-claw/internal/apihttp/uiassets"
 	"github.com/traego/kube-claw/internal/artifacts"
+	"github.com/traego/kube-claw/internal/oidcissuer"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
 )
@@ -24,6 +25,17 @@ type UIServer struct {
 	Addr      string
 	Secrets   *secrets.Service
 	Artifacts *artifacts.Service
+	// OIDC, when set, publishes the issuer's discovery doc + JWKS here — the
+	// public listener — so clouds can verify kube-claw tokens. Public keys only.
+	// The Ingress routes all of "/" here, so the issuer's /.well-known/* is
+	// reachable at the root with no chart change.
+	OIDC *oidcissuer.Issuer
+	// Console, when set, is the admin console handler (Server.ConsoleHandler):
+	// this listener then also serves /ui/*, /admin/auth/* and the bare host, so
+	// the Ingress can send EVERYTHING here with one "/" rule and the controller
+	// decides what is public. Privileged /v1/* is never mounted here. Set only
+	// when the install exposes its console (chart ui.ingress.adminUI).
+	Console http.Handler
 }
 
 func (s *UIServer) NeedLeaderElection() bool { return false }
@@ -33,6 +45,21 @@ func (s *UIServer) handler() http.Handler {
 	mux.HandleFunc("GET /ui/secret-intake/{token}", s.form)
 	mux.HandleFunc("POST /ui/secret-intake/{token}", s.submit)
 	mux.HandleFunc("GET /d/{token}", s.artifact)
+	if s.Console != nil {
+		// The console's own routes, delegated to the same auth-gated handler the
+		// admin listener serves. The more specific /ui/secret-intake/{token}
+		// patterns above still win for intake links.
+		mux.Handle("/ui", s.Console)
+		mux.Handle("/ui/", s.Console)
+		mux.Handle("/admin/auth/", s.Console)
+		mux.Handle("GET /{$}", s.Console) // bare host → /ui redirect
+	}
+	if s.OIDC != nil {
+		// At <issuer path>/.well-known/* — the root for a bare-host issuer.
+		prefix := s.OIDC.RoutePrefix()
+		mux.HandleFunc("GET "+prefix+oidcissuer.DiscoveryPath, s.oidcDiscovery)
+		mux.HandleFunc("GET "+prefix+oidcissuer.JWKSPath, s.oidcJWKS)
+	}
 	return mux
 }
 

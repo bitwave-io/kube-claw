@@ -42,3 +42,30 @@ func TestBuildStatefulSetArtifactArgs(t *testing.T) {
 		}
 	}
 }
+
+// PublicAdminUI reaches the controller as an env var (not a flag, so an older
+// controller image ignores it instead of failing to start).
+func TestBuildStatefulSetPublicAdminUI(t *testing.T) {
+	cp := &clawv1alpha1.ControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "claw", Namespace: "claw-system"}}
+	has := func() bool {
+		sts := BuildStatefulSet(cp, Desired{ControllerImage: "ctrl:1", RunnerImage: "run:1"})
+		for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "CLAW_PUBLIC_ADMIN_UI" {
+				return e.Value == "true"
+			}
+		}
+		return false
+	}
+	if has() {
+		t.Fatal("CLAW_PUBLIC_ADMIN_UI set without PublicAdminUI")
+	}
+	cp.Spec.Controller.PublicAdminUI = true
+	if !has() {
+		t.Fatal("CLAW_PUBLIC_ADMIN_UI missing with PublicAdminUI")
+	}
+	for _, a := range buildArgs(t, cp) {
+		if a == "--public-admin-ui" {
+			t.Fatal("rendered as a flag")
+		}
+	}
+}
