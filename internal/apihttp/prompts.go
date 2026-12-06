@@ -33,6 +33,20 @@ func (s *Server) claimNextTurn(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	// The agent was disabled while this session was warm: don't serve the turn
+	// (the run engine would have failed it had it got there first). The pod
+	// sees nothing pending and idles out as usual.
+	if s.agentDisabled(r.Context(), run.AgentNamespace, run.AgentName) {
+		_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
+			if e := tx.MarkRunFailed(run.ID); e != nil {
+				return e
+			}
+			return tx.AppendAudit(store.AuditEvent{Type: "agentrun.failed", RunID: run.ID, Actor: "apihttp",
+				Detail: map[string]any{"reason": "agent " + run.AgentNamespace + "/" + run.AgentName + " is disabled"}})
+		})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	// A warm pod's access token is bound to the run it logged in for; every later
 	// turn is a DIFFERENT run, so run-scoped calls (request_secret, outputs) would
 	// 401 with the login-run token. Hand back a fresh token scoped to THIS run so

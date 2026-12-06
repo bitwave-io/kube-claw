@@ -1,13 +1,18 @@
 package apihttp
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/store"
 )
 
 // createAgentReq is the friendly agent-registration shape. The handler builds
@@ -75,4 +80,77 @@ func orDefault(v, def string) string {
 		return def
 	}
 	return v
+}
+
+// apiSetAgentEnabled enables or disables an agent (`claw agents enable|disable`).
+// Body: {"enabled": bool}.
+func (s *Server) apiSetAgentEnabled(w http.ResponseWriter, r *http.Request) {
+	if !s.adminOK(r) {
+		writeErr(w, http.StatusUnauthorized, "admin credentials required")
+		return
+	}
+	var in struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&in); err != nil || in.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, `body must be {"enabled": true|false}`)
+		return
+	}
+	ns, name := r.PathValue("ns"), r.PathValue("name")
+	var a clawv1alpha1.Agent
+	if err := s.K8s.Get(r.Context(), client.ObjectKey{Namespace: ns, Name: name}, &a); apierrors.IsNotFound(err) {
+		writeErr(w, http.StatusNotFound, "agent "+ns+"/"+name+" not found")
+		return
+	} else if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.setAgentEnabled(r.Context(), &a, *in.Enabled, streamsActor(r)); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, errDefaultAgent) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"namespace": ns, "name": name, "disabled": !*in.Enabled})
+}
+
+// errDefaultAgent refuses disabling the agent Slack falls back to.
+var errDefaultAgent = errors.New("can't disable the default agent")
+
+// setAgentEnabled sets or clears an agent's disabled annotation and audits the
+// change. Callers authorize first. A merge patch (not an Update) so a status
+// write by the reconciler between our Get and this call can't conflict it.
+func (s *Server) setAgentEnabled(ctx context.Context, a *clawv1alpha1.Agent, enabled bool, actor string) error {
+	if a.IsDisabled() == !enabled {
+		return nil // already in that state
+	}
+	if !enabled && s.DefaultAgent != "" && a.Namespace == agentsNS && a.Name == s.DefaultAgent {
+		return fmt.Errorf("%w: %s is where Slack sends onboarded channels and DMs no other agent fits", errDefaultAgent, a.Name)
+	}
+	base := a.DeepCopy()
+	a.SetDisabled(!enabled)
+	if err := s.K8s.Patch(ctx, a, client.MergeFrom(base)); err != nil {
+		return err
+	}
+	event := "agent.enabled"
+	if !enabled {
+		event = "agent.disabled"
+	}
+	_ = s.Store.Tx(ctx, func(tx store.Tx) error {
+		return tx.AppendAudit(store.AuditEvent{Type: event, Actor: actor,
+			Detail: map[string]any{"agent": a.Namespace + "/" + a.Name}})
+	})
+	return nil
+}
+
+// agentDisabled reports whether an agent exists and is disabled. Lookup errors
+// read as "not disabled": callers fall through to their usual handling.
+func (s *Server) agentDisabled(ctx context.Context, ns, name string) bool {
+	if s.Reader == nil {
+		return false
+	}
+	var a clawv1alpha1.Agent
+	return s.Reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &a) == nil && a.IsDisabled()
 }

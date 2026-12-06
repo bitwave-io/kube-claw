@@ -162,15 +162,19 @@ func workflowsFor(rows []workflowRow, agent string) []workflowRow {
 	return out
 }
 
-// agentNames lists agents in the agents namespace, sorted.
+// agentNames lists the enabled agents in the agents namespace, sorted — the
+// choices for a new workflow (one for a disabled agent would never run).
 func (s *Server) agentNames(r *http.Request) []string {
 	var list clawv1alpha1.AgentList
 	if s.Reader == nil || s.Reader.List(r.Context(), &list, client.InNamespace("claw-agents")) != nil {
 		return nil
 	}
 	out := make([]string, 0, len(list.Items))
-	for _, a := range list.Items {
-		out = append(out, a.Name)
+	for i := range list.Items {
+		if list.Items[i].IsDisabled() {
+			continue
+		}
+		out = append(out, list.Items[i].Name)
 	}
 	sort.Strings(out)
 	return out

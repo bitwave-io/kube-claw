@@ -3,6 +3,7 @@ package runengine
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,6 +235,73 @@ func TestEngineEdgeCases(t *testing.T) {
 	}))
 	eng.evaluate(ctx, store.Run{ID: "run-2", AgentNamespace: "claw-agents", AgentName: "ghost", Phase: "Pending"})
 	assertPhase(t, st, "run-2", "Failed")
+}
+
+// TestDisabledAgentFailsRuns: a disabled agent takes no new runs — a queued run
+// (including one already Blocked on approval) fails instead of launching, and
+// once re-enabled the agent runs again. No Job is created for it.
+func TestDisabledAgentFailsRuns(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "claw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent := &clawv1alpha1.Agent{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws-ops", Namespace: "claw-agents",
+			Annotations: map[string]string{clawv1alpha1.AnnotationDisabled: "true"}},
+		Spec:   clawv1alpha1.AgentSpec{Image: "x@sha256:img"},
+		Status: clawv1alpha1.AgentStatus{SelectedImageDigest: "sha256:img", AgentSpecHash: "sha256:spec"},
+	}
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = clawv1alpha1.AddToScheme(scheme)
+	k8s := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).Build()
+	eng := &Engine{Store: st, K8s: k8s, RunnerImage: "r", ControllerURL: "http://c"}
+
+	must(t, st.Tx(ctx, func(tx store.Tx) error {
+		if err := tx.CreateRun(store.Run{ID: "run-p", AgentNamespace: "claw-agents", AgentName: "aws-ops", Phase: "Pending"}); err != nil {
+			return err
+		}
+		return tx.CreateRun(store.Run{ID: "run-b", AgentNamespace: "claw-agents", AgentName: "aws-ops", Phase: "Blocked"})
+	}))
+	must(t, eng.tick(ctx))
+	assertPhase(t, st, "run-p", "Failed")
+	assertPhase(t, st, "run-b", "Failed")
+	var jobs batchv1.JobList
+	must(t, k8s.List(ctx, &jobs))
+	if len(jobs.Items) != 0 {
+		t.Fatalf("a disabled agent must not launch a Job, got %d", len(jobs.Items))
+	}
+	var events []store.AuditRecord
+	must(t, st.Tx(ctx, func(tx store.Tx) error {
+		ev, err := tx.ListAudit(50)
+		events = ev
+		return err
+	}))
+	found := false
+	for _, ev := range events {
+		if ev.RunID == "run-p" && ev.Type == "agentrun.failed" && strings.Contains(ev.Detail, "aws-ops is disabled") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected an agentrun.failed audit naming the disabled agent, got %+v", events)
+	}
+
+	// Re-enabled → the next run launches.
+	var cur clawv1alpha1.Agent
+	must(t, k8s.Get(ctx, types.NamespacedName{Namespace: "claw-agents", Name: "aws-ops"}, &cur))
+	cur.SetDisabled(false)
+	must(t, k8s.Update(ctx, &cur))
+	must(t, st.Tx(ctx, func(tx store.Tx) error {
+		return tx.CreateRun(store.Run{ID: "run-ok", AgentNamespace: "claw-agents", AgentName: "aws-ops", Phase: "Pending"})
+	}))
+	must(t, eng.tick(ctx))
+	assertPhase(t, st, "run-ok", "Running")
 }
 
 func must(t *testing.T, err error) {

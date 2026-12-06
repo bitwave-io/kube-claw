@@ -167,7 +167,9 @@ func (s *Service) deferPoll(b store.StreamBinding, now time.Time) {
 	s.mu.Unlock()
 }
 
-// agentReady checks the binding's agent exists (when a k8s client is wired).
+// agentReady checks the binding's agent exists and is enabled (when a k8s
+// client is wired). Work claimed for a disabled agent would only fail at launch
+// and burn its attempts, so leave it in the queue instead.
 func (s *Service) agentReady(ctx context.Context, b store.StreamBinding) error {
 	if s.K8s == nil {
 		return nil
@@ -176,6 +178,9 @@ func (s *Service) agentReady(ctx context.Context, b store.StreamBinding) error {
 	err := s.K8s.Get(ctx, client.ObjectKey{Namespace: b.AgentNamespace, Name: b.AgentName}, &a)
 	if apierrors.IsNotFound(err) {
 		return fmt.Errorf("agent %s/%s not found — not claiming work", b.AgentNamespace, b.AgentName)
+	}
+	if err == nil && a.IsDisabled() {
+		return fmt.Errorf("agent %s/%s is disabled — not claiming work", b.AgentNamespace, b.AgentName)
 	}
 	return err
 }

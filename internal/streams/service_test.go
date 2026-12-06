@@ -10,6 +10,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
@@ -411,5 +412,45 @@ func TestNoClaimWhenAgentMissing(t *testing.T) {
 	svc.Tick(context.Background())
 	if f.status("w-1") != "claimed" {
 		t.Fatal("expected a claim once the agent exists")
+	}
+}
+
+// A binding whose agent is disabled leaves work queued (claiming it would only
+// fail every item at launch) and says why; re-enabling resumes claiming.
+func TestNoClaimWhenAgentDisabled(t *testing.T) {
+	f, srv := newFakeStreams(t)
+	svc, st := newTestService(t)
+	scheme := runtime.NewScheme()
+	_ = clawv1alpha1.AddToScheme(scheme)
+	agent := &clawv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "mapper", Namespace: "claw-agents"}}
+	agent.SetDisabled(true)
+	svc.K8s = fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).Build()
+	b := createBinding(t, svc, srv.URL, nil)
+	f.addItem("w-1", "One", `{}`)
+	svc.Tick(context.Background())
+	if f.status("w-1") != "queued" || len(tasks(t, st, b.ID, "")) != 0 {
+		t.Fatal("must not claim work for a disabled agent")
+	}
+	var got store.StreamBinding
+	_ = st.Tx(context.Background(), func(tx store.Tx) error {
+		g, err := tx.GetStreamBinding(b.ID)
+		got = g
+		return err
+	})
+	if !strings.Contains(got.LastError, "disabled") {
+		t.Fatalf("the disabled agent should surface as the binding's error, got %q", got.LastError)
+	}
+	var cur clawv1alpha1.Agent
+	if err := svc.K8s.Get(context.Background(), client.ObjectKey{Namespace: "claw-agents", Name: "mapper"}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	cur.SetDisabled(false)
+	if err := svc.K8s.Update(context.Background(), &cur); err != nil {
+		t.Fatal(err)
+	}
+	svc.Poke(b.ID)
+	svc.Tick(context.Background())
+	if f.status("w-1") != "claimed" {
+		t.Fatal("expected a claim once the agent is re-enabled")
 	}
 }
