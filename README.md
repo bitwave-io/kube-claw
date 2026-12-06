@@ -336,21 +336,59 @@ stored hashed, rotatable via `POST /v1/connectors/{id}/rotate-key`.
 
 ---
 
+## Streams work queues (queue-driven agents)
+
+Point an agent at a [Streams](https://app.streams.team) work queue and kube-claw
+works the backlog: a dispatcher in the controller claims queued items, runs the
+agent on each in its own sandboxed pod (up to a concurrency limit per queue),
+keeps the Streams lease alive while it works, and submits the agent's structured
+result. Empty queue = no pods.
+
+1. In Streams, create an **agent** with a client-credentials credential scoped to
+   `work:read work:claim work:submit`, and grant it the stream (`agentIds`).
+2. In kube-claw, add a binding under **Integrations → Streams** in the admin UI,
+   or with the CLI (the credential is read from stdin):
+
+   ```sh
+   echo "$STREAMS_CLIENT_SECRET" | claw streams create --name tickers \
+     --stream q_123 --client-id ac_456 --agent mapper --concurrency 4 \
+     --instructions "Map each ticker to its ISO 10383 MIC."
+   claw streams list        # in-flight counts, last poll, last error
+   claw streams tasks sb-…  # recent items and their runs
+   ```
+
+The agent runs in **task mode**: an autonomous persona plus a `submit_result`
+tool whose output Streams validates against the queue's output schema (the agent
+sees schema errors and can fix them). The controller holds the Streams credential
+and lease token; the pod never does. A run that ends without a result is
+released for another attempt; after `--max-attempts` (default 3) it's submitted
+with `outcome: "failed"` — add a `failed → manual` outcome override in Streams to
+route those to a human. Design: DESIGN.md §25.
+
 ## Admin UI
 
-Served by the controller at **`/ui`** (port `8443`):
+Served by the controller at **`/ui`** (port `8443`), behind sign-in (local accounts
+and optional OIDC SSO). The console has two halves:
 
-- **Secrets** — metadata + **Rotate** (mints a one-time link to set a new value).
-  Values are write-only — never viewable.
-- **Conversations** — runs grouped into continuous threads for audit (request +
-  answer; no secret values).
-- **Agents** — **create and edit** agents (name + image dropdown + prompt), with an
-  inline **idle-timeout editor**.
-- **Images / Prompts / Channels** — the base-image registry, editable prompts, and
-  the dynamic channel routing.
+**Workspace** — for everyone:
 
-Secret-intake links are served separately on port `8090`. The UI is unauthenticated
-behind a port-forward today — add auth + TLS before exposing it.
+- **Home** — your agents, your workflows, recent runs, and a getting-started guide.
+- **Agents** — describe the job, pick a toolbox (registered image) and the secrets
+  it may ask for. Each request runs in its own sandboxed pod.
+- **Workflows** — *trigger → agent → result*: on a **schedule**, in a **Slack
+  channel**, from a **Streams queue**, or from a **webhook** your app calls.
+- **Activity** — runs grouped into conversations (request + answer; never secret
+  values).
+
+**Admin** — for admins only: **Approvals**, **Secrets** (write-only values,
+rotation links), **Models**, **Images**, **People**, **Audit log**, **Settings**.
+
+**Roles.** *Members* build agents and workflows and change only what they created;
+*admins* also run the install. Existing accounts stay admin on upgrade. New SSO
+sign-ins join with the default role set on the People page (admin until you change
+it). See DESIGN.md §26.
+
+Secret-intake links are served separately on port `8090`.
 
 ---
 

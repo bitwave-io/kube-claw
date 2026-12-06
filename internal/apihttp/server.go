@@ -38,6 +38,7 @@ import (
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
+	"github.com/traego/kube-claw/internal/streams"
 )
 
 // Server is a controller-runtime Runnable that serves the HTTP API.
@@ -72,6 +73,8 @@ type Server struct {
 	EnableFakeSlackEvents bool
 	// Upgrades exposes the self-update coordinator (nil = self-update off).
 	Upgrades UpgradeAPI
+	// Streams is the work-queue integration (bindings + dispatcher; nil = off).
+	Streams *streams.Service
 }
 
 // NeedLeaderElection lets the API run on every replica (false = not gated).
@@ -148,6 +151,9 @@ func (s *Server) agentHandler() http.Handler {
 	mux.HandleFunc("GET /v1/runs/{id}/schedules", s.runSchedules)
 	mux.HandleFunc("GET /v1/runs/{id}/model", s.runModel)
 	mux.HandleFunc("POST /v1/runs/{id}/model", s.switchRunModel)
+	// Streams work item callbacks (run-token gated, exact run match).
+	mux.HandleFunc("GET /v1/runs/{id}/task", s.getRunTask)
+	mux.HandleFunc("POST /v1/runs/{id}/task/submit", s.submitTaskResult)
 	// Session (warm-pod) routes.
 	mux.HandleFunc("GET /v1/sessions/{id}/history", s.sessionHistory)
 	mux.HandleFunc("POST /v1/sessions/{id}/claim-next", s.claimNextTurn)
@@ -249,6 +255,13 @@ func (s *Server) adminHandler() http.Handler {
 	// Settings.
 	mux.HandleFunc("GET /v1/settings", s.listSettings)
 	mux.HandleFunc("PUT /v1/settings/{key}", s.setSetting)
+	// Streams work-queue bindings.
+	mux.HandleFunc("GET /v1/streams/bindings", s.apiListStreamBindings)
+	mux.HandleFunc("POST /v1/streams/bindings", s.apiCreateStreamBinding)
+	mux.HandleFunc("PATCH /v1/streams/bindings/{id}", s.apiUpdateStreamBinding)
+	mux.HandleFunc("DELETE /v1/streams/bindings/{id}", s.apiDeleteStreamBinding)
+	mux.HandleFunc("POST /v1/streams/bindings/{id}/poll", s.apiPollStreamBinding)
+	mux.HandleFunc("GET /v1/streams/bindings/{id}/tasks", s.apiListStreamTasks)
 	// Schedules management.
 	mux.HandleFunc("GET /v1/schedules", s.listSchedules)
 	mux.HandleFunc("POST /v1/schedules", s.createSchedule)
@@ -257,13 +270,8 @@ func (s *Server) adminHandler() http.Handler {
 	// /ui dashboard pages.
 	mux.HandleFunc("GET /ui/base-images", s.baseImagesPage)
 	mux.HandleFunc("POST /ui/base-images", s.baseImagesSubmit)
-	mux.HandleFunc("GET /ui/prompts", s.promptsPage)
-	mux.HandleFunc("POST /ui/prompts", s.promptsSubmit)
-	mux.HandleFunc("GET /ui/schedules", s.schedulesPage)
-	mux.HandleFunc("POST /ui/schedules/create", s.uiCreateSchedule)
-	mux.HandleFunc("POST /ui/schedules/enable", s.uiEnableSchedule)
-	mux.HandleFunc("POST /ui/schedules/delete", s.uiDeleteSchedule)
 	mux.HandleFunc("GET /ui/logo.png", s.logo)
+	mux.HandleFunc("GET /ui/static/{file}", s.staticAsset)
 	mux.HandleFunc("GET /ui", s.dashboardHome)
 	mux.HandleFunc("GET /ui/dashboard", s.dashboardHome)
 	mux.HandleFunc("GET /ui/secrets", s.secretsPage)
@@ -274,17 +282,32 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /ui/requests/deny", s.uiDenyRequest)
 	mux.HandleFunc("GET /ui/audit", s.auditPage)
 	mux.HandleFunc("GET /ui/conversations", s.conversationsPage)
-	mux.HandleFunc("GET /ui/agents", s.agentsPage)
-	mux.HandleFunc("POST /ui/agents/idle", s.agentSetIdle)
-	mux.HandleFunc("POST /ui/agents/create", s.uiCreateAgent)
-	mux.HandleFunc("GET /ui/agents/edit", s.agentEditPage)
-	mux.HandleFunc("POST /ui/agents/update", s.agentUpdate)
-	mux.HandleFunc("GET /ui/channels", s.channelsPage)
 	mux.HandleFunc("GET /ui/settings", s.settingsPage)
 	mux.HandleFunc("POST /ui/settings", s.uiSetSettings)
 	mux.HandleFunc("POST /ui/settings/check-upgrades", s.uiCheckUpgrades)
 	mux.HandleFunc("GET /ui/models", s.modelsPage)
 	mux.HandleFunc("POST /ui/models", s.modelsSubmit)
+	// Workspace: agents + workflows (members too — see memberRoutes).
+	mux.HandleFunc("GET /ui/agents", s.agentsPage)
+	mux.HandleFunc("GET /ui/agents/new", s.agentNewPage)
+	mux.HandleFunc("GET /ui/agents/edit", s.agentEditPage)
+	mux.HandleFunc("POST /ui/agents/create", s.uiCreateAgent)
+	mux.HandleFunc("POST /ui/agents/update", s.agentUpdate)
+	mux.HandleFunc("POST /ui/agents/delete", s.uiDeleteAgent)
+	mux.HandleFunc("GET /ui/workflows", s.workflowsPage)
+	mux.HandleFunc("GET /ui/workflows/new", s.workflowNewPage)
+	mux.HandleFunc("POST /ui/workflows/create", s.uiCreateWorkflow)
+	mux.HandleFunc("POST /ui/workflows/toggle", s.uiToggleWorkflow)
+	mux.HandleFunc("POST /ui/workflows/delete", s.uiDeleteWorkflow)
+	// Pages folded into Agents/Workflows keep their old links working.
+	mux.Handle("GET /ui/schedules", http.RedirectHandler("/ui/workflows", http.StatusMovedPermanently))
+	mux.Handle("GET /ui/channels", http.RedirectHandler("/ui/workflows", http.StatusMovedPermanently))
+	mux.Handle("GET /ui/prompts", http.RedirectHandler("/ui/agents", http.StatusMovedPermanently))
+	mux.HandleFunc("GET /ui/streams", s.streamsPage)
+	mux.HandleFunc("POST /ui/streams/update", s.uiUpdateStreamBinding)
+	mux.HandleFunc("POST /ui/streams/toggle", s.uiToggleStreamBinding)
+	mux.HandleFunc("POST /ui/streams/poll", s.uiPollStreamBinding)
+	mux.HandleFunc("POST /ui/streams/delete", s.uiDeleteStreamBinding)
 	return s.withAdmin(mux)
 }
 
@@ -348,7 +371,17 @@ func (s *Server) withAdmin(next http.Handler) http.Handler {
 			return
 		}
 		// Dev escape hatch: open the admin surface without auth (local/dev/tests).
+		// Everyone is an admin unless a test injected a member identity.
 		if s.AdminAllowInsecure {
+			if id, ok := adminauth.IdentityFrom(r.Context()); ok && id != nil {
+				if id.Role == "" {
+					id.Role = store.RoleAdmin
+				}
+				if id.Role != store.RoleAdmin && !memberAllowed(r) {
+					s.forbidden(w, r)
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -368,7 +401,15 @@ func (s *Server) withAdmin(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized — sign in at /ui/login or present a CLAW_API_TOKEN", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(adminauth.WithIdentity(r.Context(), id)))
+		// Console role: resolved per request (role changes apply to live
+		// sessions), then the member allowlist gates everything else.
+		id.Role = s.roleFor(r.Context(), id)
+		r = r.WithContext(adminauth.WithIdentity(r.Context(), id))
+		if id.Role != store.RoleAdmin && !memberAllowed(r) {
+			s.forbidden(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

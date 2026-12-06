@@ -53,6 +53,7 @@ var adminRoutes = []struct{ method, path string }{
 	{"POST", "/v1/users/alice/tokens"},
 	{"DELETE", "/v1/tokens/t1"},
 	{"GET", "/ui"},
+	{"GET", "/ui/static/app.css"},
 	{"GET", "/ui/secrets"},
 	{"POST", "/ui/secrets/delete"},
 	{"GET", "/ui/requests"},

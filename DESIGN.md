@@ -1105,6 +1105,212 @@ detached signatures, fail-closed when `updates.manifestPublicKey` is set.)
 
 ---
 
+## 25. Streams work queues (queue-driven agents)
+
+_(Designed + built 2026-12-05.)_
+
+### 25.1 Problem & shape
+
+Slack and connectors are *push, conversational* triggers: a human asks, the
+agent answers in a thread. [Streams](https://app.streams.team) work queues are
+*pull, transactional*: items with structured input sit in a queue, a worker
+**claims** one (a timed lease), does the work, and **submits** a structured
+result (validated against the queue's output schema, then auto-approved or held
+for human review). We want kube-claw to be that worker: point an agent at a
+queue and it works the backlog, one sandboxed pod per item, scaling out with
+depth and back to zero when the queue is empty.
+
+```
+Streams stream ──claim-next──▶ dispatcher (controller, leader-elected)
+     ▲   ▲                         │ one Pending run per item (≤ maxConcurrency)
+     │   └──renew (lease)──────────┤
+     │                             ▼
+     └──submit (controller) ◀── run engine ─▶ Job: claw-runner (task mode)
+                                   ▲                │ submit_result(output, outcome)
+                                   └──── POST /v1/runs/{id}/task/submit ◀┘
+```
+
+The "long-running runner that spawns more" is the **dispatcher**: a Runnable in
+the controller (like the scheduler), not a separate deployment. It already has
+the store, the cipher, the run engine, and leader election; a separate process
+would need its own copy of the Streams credential and a second channel back for
+results.
+
+### 25.2 Bindings
+
+A `StreamBinding` (SQLite `stream_bindings`, managed in `/ui/streams`, `claw
+streams`, `/v1/streams/bindings`) connects one Streams stream to one agent:
+
+| Field | Meaning |
+| --- | --- |
+| `baseUrl`, `streamId`, `workspaceId` | which queue (HTTPS only, except loopback / in-cluster `.svc`) |
+| `clientId` + secret | a Streams **agent credential**: OAuth client credentials (preferred; access tokens are exchanged and cached, re-exchanged once on 401) or, with no `clientId`, a fixed agent bearer token. AEAD-encrypted at rest (AD `claw-streams-credential`), never serialized. Verified against Streams (the stream must be visible) on create/rotate. |
+| `agent` | the kube-claw Agent that works the items (its image, prompt, model, secrets) |
+| `instructions` | appended to every task prompt for this queue |
+| `maxConcurrency` (2) | concurrent runs ⇒ concurrent claimed leases |
+| `pollSeconds` (15) | idle claim-poll interval; a full binding re-checks every tick |
+| `maxAttempts` (3) | tries (Streams lease generations) before submitting a failure |
+| `timeoutMinutes` (25, ≤180) | agent turn budget; Job deadline = budget + 5m |
+| `enabled` | pause stops claiming; in-flight runs finish |
+
+The Streams agent needs `work:read work:claim work:submit` and an explicit grant
+on the stream (`agentIds`).
+
+### 25.3 Dispatcher loop (every 5s, per binding)
+
+1. **Reconcile in-flight tasks** (`stream_tasks` rows in `claimed`):
+   - run still Pending/Blocked/Running → **renew** the lease once less than half
+     remains. A refused renew (`stale_lease`/`not_found`/`forbidden`: expired
+     while the controller was down, grant revoked, item deleted) marks the task
+     `lost`, fails the run, and deletes its Job — someone else may already own
+     the item.
+   - run Succeeded/Failed **without** a submitted result → **settle**: below
+     `maxAttempts`, `item.release` (back to the queue for any worker); at
+     `maxAttempts`, `item.submit` with `outcome: "failed"` and an explanatory
+     output (`{error, attempts, runId, agentOutput}`). If the output schema
+     rejects that payload, release instead (recorded on the task).
+2. **Claim** while `inFlight < maxConcurrency` and the poll is due: `item.claim`
+   (claim-next) with a fresh idempotency key, retried once with the *same* key
+   on a transport error (Streams replays the reservation instead of taking a
+   second item). Each claim becomes, in one store transaction, a Pending run
+   (`Source {"trigger":"streams","binding","stream","item"}`, `Input` = the
+   rendered task prompt) and a `stream_tasks` row holding the AEAD lease token
+   (AD `claw-streams-lease`). If recording fails the lease is released.
+
+State lives in SQLite, so a controller restart resumes renewals and settlement.
+A per-task lock serializes the dispatcher with the agent's submit callback.
+
+### 25.4 Task mode in the runner
+
+The engine launches a Streams run with `CLAW_TRIGGER=streams` and
+`CLAW_TURN_TIMEOUT`. The runner then:
+
+- swaps the Slack persona for a **task persona** (autonomous, no clarifying
+  questions, verify then submit, plain-text log line as the final reply);
+- offers `bash`, `request_secret`, `publish_document`, `list_documents`, and
+  **`submit_result(output, outcome?)`** — the chat-only tools (schedules,
+  secret registration, announce channel, per-thread model switch) are dropped;
+- gets one reminder if it ends without submitting; after that the dispatcher
+  settles the item.
+
+`submit_result` posts to `POST /v1/runs/{id}/task/submit` (agent listener,
+exact run-token match). The **controller** decrypts the lease and calls
+`item.submit`; Streams schema errors (`invalid_work`, with the validator message) come back verbatim so the
+agent can fix its output and retry. The pod never sees the Streams credential
+or the lease token. A JSON-encoded string result (`"{\"a\":1}"`) is unwrapped.
+
+### 25.5 Security notes
+
+- Credential + lease token: AEAD at rest, distinct associated data, never in
+  run Input/Source/pod env, never serialized, wiped from the row once settled.
+- The task input is untrusted data from whoever can enqueue into the stream; it
+  reaches the agent exactly like a Slack message does, inside the same sandbox
+  (NetworkPolicy, non-root, secrets gated by grants).
+- Binding management is admin-only (admin listener); the agent listener only
+  exposes the run-scoped submit/task callbacks.
+- The Streams client refuses redirects and cookies, caps responses at 8 MiB,
+  and keeps error bodies only for validation codes the agent can act on.
+
+### 25.6 Not built yet
+
+- **Task-creation webhook pickup** (Streams POSTs new items to us; we claim with
+  the pickup token): instant pickup instead of ≤`pollSeconds` latency. Needs a
+  public path on the intake listener + ingress.
+- **SSE wakeups** (`GET /api/work/live`) as a cheaper alternative to polling.
+- **Warm task pods** (one pod working several items sequentially) — today each
+  item is a fresh Job, which is the right isolation default.
+- Per-binding model override and Slack notifications for failed items.
+
+---
+
+## 26. Workspace and roles (members build, admins run the install)
+
+The console used to be one flat admin tool. It is now split in two:
+
+- **Workspace** — Home, **Agents**, **Workflows**, **Activity**. Where people
+  *build and use* agents.
+- **Admin** — Approvals, Secrets, Models, Images, **People**, Audit log, Settings.
+  Where the install is *run*: the building blocks (images, models, secrets) and the
+  policy (who may sign in, who approves what).
+
+### 26.1 Roles
+
+Two roles, enforced server-side on every request to the admin listener:
+
+| | member | admin |
+|---|---|---|
+| Workspace pages | yes | yes |
+| Create agents and workflows | yes | yes |
+| Change or delete an agent / workflow | only their own | any |
+| Admin pages and the `/v1` admin API | **no (403)** | yes |
+| See Slack DM runs in Activity | no | yes |
+
+- The gate is an **allowlist** (`memberRoutes` in `internal/apihttp/authz.go`): a
+  route that isn't listed is admin-only, so a newly added admin page is protected by
+  default. Browsers get a friendly "This page is for admins" page; API clients get
+  JSON 403.
+- **Local accounts** carry a `role` column (default `admin`, so every pre-existing
+  account keeps full access on upgrade). API tokens act as their account — a member's
+  token can't reach the admin API. Role changes apply to live sessions and tokens on
+  the next request.
+- **SSO people** are recorded in `sso_users` on first sign-in with the install's
+  default role (`auth.sso_default_role`, unset → `admin`, preserving pre-roles
+  behavior). An admin flips it to `member` on the People page once members exist.
+  Lock-out guard: if no admin exists at all, the first SSO person to sign in becomes
+  admin regardless of the default.
+- **Last-admin guard** on role changes: the last admin (local or SSO) can't be
+  demoted; the seeded `admin` account can't be demoted at all.
+- Insecure dev mode (`AdminAllowInsecure`) treats the caller as admin.
+
+### 26.2 Ownership
+
+Everything a member creates records its creator — `created_by` on schedules, channel
+configs, connectors and Streams bindings; the `claw.run/created-by` annotation on
+Agents. The principal is the account username, or the lowercased email for SSO.
+`canManage = admin || created_by == principal`. Rows created before roles (empty
+`created_by`) are admin-managed. Non-owners see an agent read-only and can still
+*use* it in their own workflows: agents are shared tools, workflows are personal
+wiring.
+
+### 26.3 Agents (the builder)
+
+A member describes the job ("What should it do?"), picks a **toolbox** (a
+registered base image — members can't name arbitrary images), and ticks which
+**secrets it may ask for** (existing secrets only; each grant still goes through
+the secret's approvers). The builder writes the Agent CRD (`spec.model.systemPrompt`,
+used by the Slack router to pick an agent) and the editable prompt in the store (used
+by the run engine), so the two never drift. Delete is refused while workflows still
+reference the agent.
+
+### 26.4 Workflows: trigger → agent → result
+
+A workflow is one view over four existing trigger mechanisms; no new storage:
+
+| Kind | When | Then | Backed by |
+|---|---|---|---|
+| Schedule | hourly / daily / weekdays / weekly / custom cron (UTC) | Activity, optionally a Slack channel | `schedules` |
+| Slack channel | an @mention (or every message) in a channel | reply in thread or channel | `channel_configs` |
+| Streams queue | work lands in a Streams queue | a validated result submitted back (§25) | `stream_bindings` |
+| Webhook | your app POSTs to `/v1/connectors/{id}/messages` | answer POSTed to your callback URL | `connectors` |
+
+The guided form is three steps (When / Who / Then). Schedules are built from
+friendly choices, validated with the same cron parser the scheduler uses, and shown
+back in words ("Weekdays at 09:00 UTC"). A Slack channel belongs to whoever wired it
+up; another member can't take it over. Webhook credentials (API key + signing
+secret) are shown exactly once, with `Cache-Control: no-store`.
+
+The old `/ui/schedules`, `/ui/channels` and `/ui/prompts` pages are gone (301 to
+Workflows / Agents); their `/v1` APIs are unchanged and stay admin-only.
+
+### 26.5 Not yet
+
+- Teams / shared ownership (today ownership is one person; admins are the escape
+  hatch).
+- Per-member quotas and model restrictions.
+- A member-scoped API (members use the console; automation uses admin tokens).
+
+---
+
 ## GSTACK REVIEW REPORT
 
 | Review | Trigger | Why | Runs | Status | Findings |

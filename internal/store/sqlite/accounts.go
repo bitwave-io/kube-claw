@@ -17,11 +17,12 @@ func (t *tx) UpsertUser(u store.User) error {
 		u.CreatedAt = now
 	}
 	_, err := t.tx.Exec(
-		`INSERT INTO users (name, pw_hash, disabled, created_at, updated_at)
-		 VALUES (?,?,?,?,?)
+		`INSERT INTO users (name, pw_hash, disabled, created_at, updated_at, role)
+		 VALUES (?,?,?,?,?,?)
 		 ON CONFLICT(name) DO UPDATE SET
-		   pw_hash=excluded.pw_hash, disabled=excluded.disabled, updated_at=excluded.updated_at`,
-		u.Name, u.PasswordHash, boolInt(u.Disabled), u.CreatedAt, now)
+		   pw_hash=excluded.pw_hash, disabled=excluded.disabled, updated_at=excluded.updated_at,
+		   role=excluded.role`,
+		u.Name, u.PasswordHash, boolInt(u.Disabled), u.CreatedAt, now, store.NormalizeRole(u.Role))
 	return err
 }
 
@@ -30,8 +31,8 @@ func (t *tx) GetUser(name string) (store.User, error) {
 	var u store.User
 	var disabled int
 	err := t.tx.QueryRow(
-		`SELECT name, pw_hash, disabled, created_at, updated_at FROM users WHERE name=?`, name).
-		Scan(&u.Name, &u.PasswordHash, &disabled, &u.CreatedAt, &u.UpdatedAt)
+		`SELECT name, pw_hash, disabled, created_at, updated_at, role FROM users WHERE name=?`, name).
+		Scan(&u.Name, &u.PasswordHash, &disabled, &u.CreatedAt, &u.UpdatedAt, &u.Role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.User{}, store.ErrNotFound
 	}
@@ -45,7 +46,7 @@ func (t *tx) GetUser(name string) (store.User, error) {
 // ListUsers returns all accounts, by name.
 func (t *tx) ListUsers() ([]store.User, error) {
 	rows, err := t.tx.Query(
-		`SELECT name, pw_hash, disabled, created_at, updated_at FROM users ORDER BY name`)
+		`SELECT name, pw_hash, disabled, created_at, updated_at, role FROM users ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +55,7 @@ func (t *tx) ListUsers() ([]store.User, error) {
 	for rows.Next() {
 		var u store.User
 		var disabled int
-		if err := rows.Scan(&u.Name, &u.PasswordHash, &disabled, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := rows.Scan(&u.Name, &u.PasswordHash, &disabled, &u.CreatedAt, &u.UpdatedAt, &u.Role); err != nil {
 			return nil, err
 		}
 		u.Disabled = disabled != 0
@@ -209,4 +210,85 @@ func affected(res sql.Result, err error) error {
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+// SetUserRole sets a local account's console role.
+func (t *tx) SetUserRole(name, role string) error {
+	res, err := t.tx.Exec(`UPDATE users SET role=?, updated_at=? WHERE name=?`,
+		store.NormalizeRole(role), store.NowRFC3339(), name)
+	return affected(res, err)
+}
+
+// --- SSO people ---
+
+const ssoCols = `email, subject, role, first_seen, last_seen`
+
+func scanSSOUser(s interface{ Scan(...any) error }) (store.SSOUser, error) {
+	var u store.SSOUser
+	var subject sql.NullString
+	if err := s.Scan(&u.Email, &subject, &u.Role, &u.FirstSeen, &u.LastSeen); err != nil {
+		return u, err
+	}
+	u.Subject = subject.String
+	u.Role = store.NormalizeRole(u.Role)
+	return u, nil
+}
+
+// GetSSOUser returns an SSO person by email, or ErrNotFound.
+func (t *tx) GetSSOUser(email string) (store.SSOUser, error) {
+	u, err := scanSSOUser(t.tx.QueryRow(`SELECT `+ssoCols+` FROM sso_users WHERE email=?`, strings.ToLower(email)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.SSOUser{}, store.ErrNotFound
+	}
+	return u, err
+}
+
+// CreateSSOUser records a first sign-in (no-op when the email is known).
+func (t *tx) CreateSSOUser(u store.SSOUser) error {
+	now := store.NowRFC3339()
+	if u.FirstSeen == "" {
+		u.FirstSeen = now
+	}
+	if u.LastSeen == "" {
+		u.LastSeen = u.FirstSeen
+	}
+	_, err := t.tx.Exec(`INSERT INTO sso_users (`+ssoCols+`) VALUES (?,?,?,?,?) ON CONFLICT(email) DO NOTHING`,
+		strings.ToLower(u.Email), u.Subject, store.NormalizeRole(u.Role), u.FirstSeen, u.LastSeen)
+	return err
+}
+
+// TouchSSOUser updates the subject and last-seen time.
+func (t *tx) TouchSSOUser(email, subject, at string) error {
+	res, err := t.tx.Exec(`UPDATE sso_users SET subject=?, last_seen=? WHERE email=?`, subject, at, strings.ToLower(email))
+	return affected(res, err)
+}
+
+// SetSSOUserRole sets an SSO person's role.
+func (t *tx) SetSSOUserRole(email, role string) error {
+	res, err := t.tx.Exec(`UPDATE sso_users SET role=? WHERE email=?`, store.NormalizeRole(role), strings.ToLower(email))
+	return affected(res, err)
+}
+
+// ListSSOUsers returns everyone who signed in with SSO, by email.
+func (t *tx) ListSSOUsers() ([]store.SSOUser, error) {
+	rows, err := t.tx.Query(`SELECT ` + ssoCols + ` FROM sso_users ORDER BY email`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.SSOUser
+	for rows.Next() {
+		u, err := scanSSOUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSSOUser forgets an SSO person.
+func (t *tx) DeleteSSOUser(email string) error {
+	res, err := t.tx.Exec(`DELETE FROM sso_users WHERE email=?`, strings.ToLower(email))
+	return affected(res, err)
 }

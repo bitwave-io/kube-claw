@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"testing"
+	"time"
 
 	"github.com/traego/kube-claw/internal/store"
 )
@@ -83,5 +84,27 @@ func TestBuildRunJob(t *testing.T) {
 	}
 	if psc == nil || psc.FSGroup == nil || *psc.FSGroup != 65532 {
 		t.Error("expected fsGroup=65532 so the secrets volume is writable")
+	}
+}
+
+func TestApplyTaskMode(t *testing.T) {
+	run := store.Run{ID: "run-task", AgentName: "mapper", AgentNamespace: "claw-agents"}
+	job := BuildRunJob(run, "img", "http://c", "do the item", "", "", "", "")
+	ApplyTaskMode(job, "streams", 40*time.Minute)
+	env := map[string]string{}
+	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
+		env[e.Name] = e.Value
+	}
+	if env["CLAW_TRIGGER"] != "streams" || env["CLAW_TURN_TIMEOUT"] != "40m0s" {
+		t.Fatalf("task env = %v", env)
+	}
+	if got := *job.Spec.ActiveDeadlineSeconds; got != int64(45*60) {
+		t.Fatalf("deadline = %d, want budget + 5m headroom", got)
+	}
+	// A short budget never LOWERS the default hard ceiling.
+	job2 := BuildRunJob(run, "img", "http://c", "x", "", "", "", "")
+	ApplyTaskMode(job2, "streams", time.Minute)
+	if got := *job2.Spec.ActiveDeadlineSeconds; got != 1800 {
+		t.Fatalf("deadline = %d, want the 1800s default kept", got)
 	}
 }

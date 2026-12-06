@@ -8,7 +8,7 @@ import (
 	"github.com/traego/kube-claw/internal/store"
 )
 
-const schedCols = `id, agent_ns, agent_name, cron, prompt, channel, enabled, last_run_at, next_run_at, created_at`
+const schedCols = `id, agent_ns, agent_name, cron, prompt, channel, enabled, last_run_at, next_run_at, created_at, created_by`
 
 // SetSchedule creates or replaces a schedule.
 func (t *tx) SetSchedule(s store.Schedule) error {
@@ -20,13 +20,13 @@ func (t *tx) SetSchedule(s store.Schedule) error {
 		enabled = 1
 	}
 	_, err := t.tx.Exec(
-		`INSERT INTO schedules (`+schedCols+`) VALUES (?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO schedules (`+schedCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   agent_ns=excluded.agent_ns, agent_name=excluded.agent_name, cron=excluded.cron,
 		   prompt=excluded.prompt, channel=excluded.channel, enabled=excluded.enabled,
 		   last_run_at=excluded.last_run_at, next_run_at=excluded.next_run_at`,
 		s.ID, s.AgentNamespace, s.AgentName, s.Cron, s.Prompt, s.Channel, enabled,
-		s.LastRunAt, s.NextRunAt, s.CreatedAt,
+		s.LastRunAt, s.NextRunAt, s.CreatedAt, s.CreatedBy,
 	)
 	if err != nil {
 		return fmt.Errorf("set schedule: %w", err)
@@ -37,12 +37,13 @@ func (t *tx) SetSchedule(s store.Schedule) error {
 func scanSchedule(s interface{ Scan(...any) error }) (store.Schedule, error) {
 	var sc store.Schedule
 	var enabled int
-	var channel, lastRun, nextRun sql.NullString
+	var channel, lastRun, nextRun, createdBy sql.NullString
 	err := s.Scan(&sc.ID, &sc.AgentNamespace, &sc.AgentName, &sc.Cron, &sc.Prompt,
-		&channel, &enabled, &lastRun, &nextRun, &sc.CreatedAt)
+		&channel, &enabled, &lastRun, &nextRun, &sc.CreatedAt, &createdBy)
 	if err != nil {
 		return sc, err
 	}
+	sc.CreatedBy = createdBy.String
 	sc.Channel, sc.LastRunAt, sc.NextRunAt = channel.String, lastRun.String, nextRun.String
 	sc.Enabled = enabled != 0
 	return sc, nil

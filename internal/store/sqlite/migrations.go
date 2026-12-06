@@ -19,6 +19,12 @@ var additiveColumns = []string{
 	// ("" = hand-entered/local). enabled is the selective-disable flag.
 	`ALTER TABLE models ADD COLUMN provider_name TEXT`,
 	`ALTER TABLE models ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`,
+	// Console roles + ownership: role on local accounts ('' reads as admin),
+	// created_by on the things members can make (agents carry it as a label).
+	`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'`,
+	`ALTER TABLE schedules ADD COLUMN created_by TEXT`,
+	`ALTER TABLE channel_configs ADD COLUMN created_by TEXT`,
+	`ALTER TABLE connectors ADD COLUMN created_by TEXT`,
 }
 
 // migrations is the ordered list of schema statements (DESIGN.md §7). All are
@@ -311,6 +317,61 @@ var migrations = []string{
 		enabled              INTEGER NOT NULL DEFAULT 0,
 		updated_at           TEXT NOT NULL
 	);`,
+
+	// Streams work-queue bindings (DESIGN.md §25). secret_cipher is the AEAD
+	// client secret (or fixed bearer token when client_id is empty).
+	`CREATE TABLE IF NOT EXISTS stream_bindings (
+		id              TEXT PRIMARY KEY,
+		name            TEXT NOT NULL UNIQUE,
+		base_url        TEXT NOT NULL,
+		stream_id       TEXT NOT NULL,
+		stream_name     TEXT,
+		workspace_id    TEXT,
+		client_id       TEXT,
+		secret_cipher   BLOB,
+		agent_ns        TEXT NOT NULL,
+		agent_name      TEXT NOT NULL,
+		instructions    TEXT,
+		max_concurrency INTEGER NOT NULL DEFAULT 1,
+		poll_seconds    INTEGER NOT NULL DEFAULT 15,
+		max_attempts    INTEGER NOT NULL DEFAULT 3,
+		timeout_minutes INTEGER NOT NULL DEFAULT 25,
+		enabled         INTEGER NOT NULL DEFAULT 1,
+		last_poll_at    TEXT,
+		last_error      TEXT,
+		created_at      TEXT NOT NULL,
+		updated_at      TEXT NOT NULL,
+		created_by      TEXT
+	);`,
+	// People who signed in via OIDC SSO, keyed by lowercased email, with the
+	// console role an admin gave them (first sign-in gets the default role).
+	`CREATE TABLE IF NOT EXISTS sso_users (
+		email      TEXT PRIMARY KEY,
+		subject    TEXT,
+		role       TEXT NOT NULL,
+		first_seen TEXT NOT NULL,
+		last_seen  TEXT NOT NULL
+	);`,
+	// One row per claimed work item. lease_cipher is the AEAD Streams lease
+	// token — the reservation secret the controller (never the pod) submits with.
+	`CREATE TABLE IF NOT EXISTS stream_tasks (
+		run_id           TEXT PRIMARY KEY,
+		binding_id       TEXT NOT NULL,
+		item_id          TEXT NOT NULL,
+		title            TEXT,
+		external_key     TEXT,
+		status           TEXT NOT NULL,
+		lease_cipher     BLOB,
+		generation       INTEGER NOT NULL DEFAULT 0,
+		lease_expires_at TEXT,
+		lease_seconds    INTEGER NOT NULL DEFAULT 0,
+		output_schema    TEXT,
+		outcome          TEXT,
+		error            TEXT,
+		created_at       TEXT NOT NULL,
+		updated_at       TEXT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS stream_tasks_by_binding ON stream_tasks(binding_id, status);`,
 
 	`CREATE INDEX IF NOT EXISTS grants_by_agent  ON grants(agent_ns, agent_name);`,
 	`CREATE INDEX IF NOT EXISTS grants_by_secret ON grants(secret_id);`,

@@ -43,6 +43,7 @@ import (
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
 	"github.com/traego/kube-claw/internal/store/sqlite"
+	"github.com/traego/kube-claw/internal/streams"
 	"github.com/traego/kube-claw/internal/upgrade"
 	"github.com/traego/kube-claw/internal/version"
 )
@@ -248,6 +249,9 @@ func main() {
 		log.Info("WARNING: no admin account exists and CLAW_ADMIN_PASSWORD is unset; the admin surface has no way to sign in. Set CLAW_ADMIN_PASSWORD (seeds 'admin') or CLAW_ADMIN_ALLOW_INSECURE=true for local dev.")
 	}
 
+	// Streams work-queue integration: binding service + dispatcher Runnable.
+	streamsSvc := &streams.Service{Store: st, Cipher: cipher, K8s: mgr.GetClient()}
+
 	// The shared Server holds handlers + services for both listeners.
 	apiSrv := &apihttp.Server{
 		Addr:                  apiAddr,
@@ -268,6 +272,7 @@ func main() {
 		AdminAllowInsecure:    allowInsecure,
 		EnableFakeSlackEvents: os.Getenv("CLAW_ENABLE_FAKE_SLACK") == "true",
 		Upgrades:              upgradeOrNil(upgradeCoord),
+		Streams:               streamsSvc,
 	}
 	// Agent-facing listener (runner callbacks; uncached reader so /v1/agents works
 	// without waiting on caches).
@@ -318,6 +323,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Streams work-queue dispatcher (DESIGN.md §25): claims queued items for
+	// each binding and launches one run per item, up to its concurrency.
+	if err := mgr.Add(streamsSvc); err != nil {
+		log.Error(err, "unable to add streams dispatcher")
+		os.Exit(1)
+	}
 	if err := mgr.Add(&scheduler.Scheduler{Store: st, Interval: 30 * time.Second}); err != nil {
 		log.Error(err, "unable to add scheduler")
 		os.Exit(1)
