@@ -162,3 +162,28 @@ func TestAdminBrowserRedirectVsChallenge(t *testing.T) {
 		t.Fatalf("programmatic GET = %d hdr=%q, want 401 + Bearer challenge", rr2.Code, rr2.Header().Get("WWW-Authenticate"))
 	}
 }
+
+// TestAdminRootRedirectsToConsole: the bare host lands on /ui without auth
+// (the redirect reveals nothing), and the exemption covers exactly "/" — an
+// unknown path must still hit the admin gate, not fall through to a redirect.
+func TestAdminRootRedirectsToConsole(t *testing.T) {
+	s := fullServer(t)
+	ch, _ := newTestAdminChain()
+	s.Admin = ch
+	s.AdminAllowInsecure = false
+	h := s.adminHandler()
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest("GET", "/", nil))
+	if rr.Code != http.StatusFound || rr.Header().Get("Location") != "/ui" {
+		t.Fatalf("GET / = %d Location=%q, want 302 → /ui", rr.Code, rr.Header().Get("Location"))
+	}
+
+	for _, rt := range []struct{ method, path string }{{"POST", "/"}, {"GET", "/nope"}, {"GET", "/v1"}} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(rt.method, rt.path, nil))
+		if rr.Code != http.StatusUnauthorized && rr.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s: unauthenticated = %d, want 401 (or 405 for POST /)", rt.method, rt.path, rr.Code)
+		}
+	}
+}

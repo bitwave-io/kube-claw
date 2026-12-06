@@ -111,5 +111,15 @@ spec:
                 name: claw-controller
                 port:
                   number: {{ .Values.service.adminPort }}
+          # Bare host: the admin listener redirects exactly "/" to /ui. Exact,
+          # not Prefix — a "/" Prefix would publicly expose the whole admin
+          # listener (privileged /v1/*) as the catch-all.
+          - path: /
+            pathType: Exact
+            backend:
+              service:
+                name: claw-controller
+                port:
+                  number: {{ .Values.service.adminPort }}
           {{- end }}
 {{- end }}
