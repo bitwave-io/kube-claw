@@ -1144,7 +1144,7 @@ streams`, `/v1/streams/bindings`) connects one Streams stream to one agent:
 
 | Field | Meaning |
 | --- | --- |
-| `baseUrl`, `streamId`, `workspaceId` | which queue (HTTPS only, except loopback / in-cluster `.svc`) |
+| `baseUrl`, `streamId`, `workspaceId` | which queue. `baseUrl` blank = Streams cloud (`https://app.streams.team`); a self-hosted origin is admin-only in the console (the controller calls it with the pasted credential, so members can't aim it at arbitrary hosts). HTTPS only, except loopback / in-cluster `.svc`. `streamId` blank = the agent's only visible stream (the credential's `GET /api/work` lists them; several ⇒ the caller must pick — the console offers a picker). `workspaceId` is an optional constraint; the credential already selects the workspace. `name` defaults to the stream's name. |
 | `clientId` + secret | a Streams **agent credential**: OAuth client credentials (preferred; access tokens are exchanged and cached, re-exchanged once on 401) or, with no `clientId`, a fixed agent bearer token. AEAD-encrypted at rest (AD `claw-streams-credential`), never serialized. Verified against Streams (the stream must be visible) on create/rotate. |
 | `agent` | the kube-claw Agent that works the items (its image, prompt, model, secrets) |
 | `instructions` | appended to every task prompt for this queue |

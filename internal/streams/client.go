@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -131,9 +132,20 @@ type Config struct {
 	Timeout     time.Duration // per-request timeout (default 30s)
 }
 
-// NewClient validates the origin and builds a client.
+// DefaultBaseURL is Streams cloud. Only self-hosted Streams needs another origin.
+const DefaultBaseURL = "https://app.streams.team"
+
+// BaseURLOrDefault returns raw, or Streams cloud when raw is blank.
+func BaseURLOrDefault(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return DefaultBaseURL
+	}
+	return raw
+}
+
+// NewClient validates the origin (blank = Streams cloud) and builds a client.
 func NewClient(cfg Config) (*Client, error) {
-	base, err := ParseBaseURL(cfg.BaseURL)
+	base, err := ParseBaseURL(BaseURLOrDefault(cfg.BaseURL))
 	if err != nil {
 		return nil, err
 	}
@@ -349,6 +361,45 @@ func (c *Client) GetStream(ctx context.Context, streamID string) (*Stream, error
 	}
 	return nil, &APIError{StatusCode: http.StatusNotFound, Code: "not_found",
 		Message: "stream not visible to this agent (check the stream's agent grants)"}
+}
+
+// maxStreamPages bounds ListStreams; an agent with more streams than this is
+// asked to pick by id.
+const maxStreamPages = 20
+
+// ListStreams returns every stream this credential's agent has been granted
+// (Streams scopes GET /api/work to the token's agent and workspace), sorted by
+// name. It follows the stream cursor; items are not needed, so the item page
+// is kept to one.
+func (c *Client) ListStreams(ctx context.Context) ([]Stream, error) {
+	seen := map[string]bool{}
+	var all []Stream
+	cursor := ""
+	for page := 0; page < maxStreamPages; page++ {
+		q := url.Values{"limit": {"1"}}
+		if cursor != "" {
+			q.Set("queueCursor", cursor)
+		}
+		var out struct {
+			Queues          []Stream `json:"queues"`
+			NextQueueCursor string   `json:"nextQueueCursor"`
+		}
+		if err := c.authed(ctx, http.MethodGet, "/api/work", q, nil, &out); err != nil {
+			return nil, err
+		}
+		for _, s := range out.Queues {
+			if s.ID != "" && !seen[s.ID] {
+				seen[s.ID] = true
+				all = append(all, s)
+			}
+		}
+		if out.NextQueueCursor == "" || out.NextQueueCursor == cursor {
+			break
+		}
+		cursor = out.NextQueueCursor
+	}
+	sort.SliceStable(all, func(i, j int) bool { return strings.ToLower(all[i].Name) < strings.ToLower(all[j].Name) })
+	return all, nil
 }
 
 func (c *Client) authed(ctx context.Context, method, path string, q url.Values, body []byte, out any) error {

@@ -235,6 +235,11 @@ type workflowNewData struct {
 	Created *webhookCreated
 	// StreamsOff: the controller runs without the Streams dispatcher.
 	StreamsOff bool
+	// Queue workflows: admins may point at a self-hosted Streams; Streams
+	// lists the agent's streams when a create needs a pick (no-JS fallback).
+	IsAdmin      bool
+	StreamsCloud string
+	Streams      []streams.Stream
 }
 
 // Weekdays are the weekly-schedule day choices, Monday first.
@@ -253,6 +258,7 @@ type webhookCreated struct {
 func (s *Server) workflowNewPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	d := workflowNewData{Kinds: workflowKinds, Agents: s.agentNames(r), StreamsOff: s.Streams == nil,
+		IsAdmin: isAdminReq(r), StreamsCloud: streams.DefaultBaseURL,
 		Form: map[string]string{"agent": q.Get("agent"), "freq": "daily", "time": "09:00", "weekday": "1",
 			"minute": "0", "respond": "mention", "reply": "thread"}}
 	if k, ok := kindByKey(q.Get("kind")); ok {
@@ -320,14 +326,23 @@ Copy these now — the key and signing secret are never shown again.</div></div>
 </div>
 {{else if eq .Kind.Key "queue"}}
 {{if .StreamsOff}}<div class="callout callout-bad">{{icon "alert"}}<div class=callout-body>This controller runs without the Streams dispatcher, so queue workflows can't be created.</div></div>{{end}}
+<div class=callout>{{icon "info"}}<div class=callout-body><div class=callout-title>Connect a Streams agent</div>
+In Streams, open <b>Agents</b>, pick (or create) the agent that should do this work and create a credential for it.
+Then open your stream's <b>settings → Agent access</b> and add that agent. The agent's <b>kube-claw</b> tab in Streams walks through it.</div></div>
 <div class=form-grid>
-<div class="field span-2"><label for=wf-url>Streams URL</label><input id=wf-url name=baseUrl required class=mono value="{{index .Form "baseUrl"}}" placeholder="https://app.streams.team"></div>
-<div class=field><label for=wf-stream>Stream (queue) id</label><input id=wf-stream name=streamId required class=mono value="{{index .Form "streamId"}}" placeholder="queue_…"></div>
-<div class=field><label for=wf-ws>Workspace id <span class=faint>(optional)</span></label><input id=wf-ws name=workspaceId class=mono value="{{index .Form "workspaceId"}}"></div>
-<div class=field><label for=wf-cid>Streams agent client id</label><input id=wf-cid name=clientId class=mono autocomplete=off value="{{index .Form "clientId"}}" placeholder="ac_…">
-<div class=help>Leave blank when pasting a fixed agent token.</div></div>
+<div class=field><label for=wf-cid>Client ID</label><input id=wf-cid name=clientId class=mono autocomplete=off value="{{index .Form "clientId"}}" placeholder="ac_…">
+<div class=help>Leave blank if you're pasting a fixed agent token.</div></div>
 <div class=field><label for=wf-sec>Client secret or agent token</label><input id=wf-sec name=secret type=password required class=mono autocomplete=new-password>
 <div class=help>Checked against Streams, then stored encrypted.</div></div>
+<div class="field span-2"><label for=wf-stream>Stream</label>
+<div class=input-row><select id=wf-stream name=streamId>
+{{if .Streams}}{{range .Streams}}<option value="{{.ID}}"{{if eq .ID (index $.D.Form "streamId")}} selected{{end}}>{{.Name}}</option>{{end}}
+{{else}}<option value="">The agent's stream (if it can see just one)</option>{{end}}</select>
+<button type=button class=btn-secondary data-streams-lookup=wf-stream-status>{{icon "search"}}Find streams</button></div>
+<div class=help id=wf-stream-status aria-live=polite>{{if .Streams}}Choose which stream this workflow works.{{else}}Paste the credential, then find the streams this agent can work.{{end}}</div></div>
+{{if .IsAdmin}}<details class="disclosure span-2"{{if index .Form "baseUrl"}} open{{end}}><summary>Self-hosted Streams?</summary><div class=disclosure-body>
+<div class=field><label for=wf-url>Streams URL</label><input id=wf-url name=baseUrl class=mono value="{{index .Form "baseUrl"}}" placeholder="{{.StreamsCloud}}">
+<div class=help>Leave blank for Streams cloud. Only admins can change this.</div></div></div></details>{{end}}
 </div>
 {{else if eq .Kind.Key "webhook"}}
 <div class=help>Your app POSTs a message to a webhook URL kube-claw gives you (with an API key shown once after you create it).</div>
@@ -340,7 +355,7 @@ Copy these now — the key and signing secret are never shown again.</div></div>
 <div class=field><label for=wf-task>Task</label><textarea id=wf-task name=prompt required placeholder="Summarize yesterday's GCP spend by project and flag anything 20% above its weekly average.">{{index .Form "prompt"}}</textarea>
 <div class=help>What the agent should do each time. Write it like a request to a colleague.</div></div>
 {{else if eq .Kind.Key "queue"}}
-<div class=field><label for=wf-name>Name</label><input id=wf-name name=name required value="{{index .Form "name"}}" placeholder="ticker-mapping"></div>
+<div class=field><label for=wf-name>Name <span class=faint>(optional)</span></label><input id=wf-name name=name value="{{index .Form "name"}}" placeholder="Defaults to the stream's name"></div>
 <div class=field><label for=wf-instr>Instructions for every item <span class=faint>(optional)</span></label><textarea id=wf-instr name=instructions placeholder="Map each ticker to its ISO 10383 MIC using the exchange's official listing data.">{{index .Form "instructions"}}</textarea>
 <div class=help>Each item's input and required output schema are included automatically.</div></div>
 {{else if eq .Kind.Key "webhook"}}
@@ -390,8 +405,14 @@ func (s *Server) uiCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	agent := form["agent"]
 	fail := func(err error) {
-		s.renderWorkflowNew(w, r, http.StatusBadRequest, workflowNewData{Kind: kind, Kinds: workflowKinds,
-			Agents: s.agentNames(r), Form: form, Error: err.Error(), StreamsOff: s.Streams == nil})
+		d := workflowNewData{Kind: kind, Kinds: workflowKinds, Agents: s.agentNames(r), Form: form,
+			Error: err.Error(), StreamsOff: s.Streams == nil, IsAdmin: isAdminReq(r), StreamsCloud: streams.DefaultBaseURL}
+		var choose *streams.ChooseStreamError
+		if errors.As(err, &choose) {
+			d.Streams = choose.Streams
+			d.Error += ". Paste the secret again and choose the stream."
+		}
+		s.renderWorkflowNew(w, r, http.StatusBadRequest, d)
 	}
 	if agent == "" || !s.agentExists(r, "claw-agents", agent) {
 		fail(fmt.Errorf("pick an existing agent"))
@@ -462,8 +483,13 @@ func (s *Server) uiCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 			fail(errors.New("this controller runs without the Streams dispatcher"))
 			return
 		}
-		in := streams.BindingInput{Name: form["name"], BaseURL: form["baseUrl"], StreamID: form["streamId"],
-			WorkspaceID: form["workspaceId"], ClientID: form["clientId"], Secret: r.PostForm.Get("secret"),
+		baseURL, err := streamsBaseFor(r, form["baseUrl"])
+		if err != nil {
+			fail(err)
+			return
+		}
+		in := streams.BindingInput{Name: form["name"], BaseURL: baseURL, StreamID: form["streamId"],
+			ClientID: form["clientId"], Secret: r.PostForm.Get("secret"),
 			AgentNamespace: "claw-agents", AgentName: agent, Instructions: r.PostForm.Get("instructions"),
 			MaxConcurrency: atoiOr(form["maxConcurrency"], 0), MaxAttempts: atoiOr(form["maxAttempts"], 0),
 			PollSeconds: atoiOr(form["pollSeconds"], 0), TimeoutMinutes: atoiOr(form["timeoutMinutes"], 0),
@@ -502,6 +528,52 @@ func (s *Server) uiCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 			Created: &webhookCreated{Name: conn.Name, IngestPath: "/v1/connectors/" + conn.ID + "/messages",
 				APIKey: key, SigningSecret: conn.SigningSecret, Agent: agent}})
 	}
+}
+
+// streamsBaseFor picks the Streams origin for a console request: Streams cloud,
+// unless an admin names a self-hosted one. Members can't aim the controller at
+// arbitrary hosts (it calls the origin with the credential they paste).
+func streamsBaseFor(r *http.Request, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.TrimRight(raw, "/") == streams.DefaultBaseURL {
+		return streams.DefaultBaseURL, nil
+	}
+	if !isAdminReq(r) {
+		return "", errors.New("only admins can connect to a self-hosted Streams")
+	}
+	return raw, nil
+}
+
+// uiStreamsLookup lists the streams a pasted agent credential can work, so the
+// queue form offers a picker instead of asking for ids. JSON in the page's
+// fetch; the credential is used for this one call and not stored.
+func (s *Server) uiStreamsLookup(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	w.Header().Set("Cache-Control", "no-store")
+	if s.Streams == nil {
+		writeErr(w, http.StatusServiceUnavailable, "this controller runs without the Streams dispatcher")
+		return
+	}
+	base, err := streamsBaseFor(r, r.PostForm.Get("baseUrl"))
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	all, err := s.Streams.DiscoverStreams(r.Context(), base, r.PostForm.Get("clientId"), r.PostForm.Get("secret"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	type row struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		Description string `json:"description,omitempty"`
+	}
+	out := make([]row, 0, len(all))
+	for _, st := range all {
+		out = append(out, row{st.ID, st.Name, st.Description})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"streams": out})
 }
 
 // uiToggleWorkflow pauses/resumes a schedule or queue (and lets an admin

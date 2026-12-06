@@ -40,9 +40,9 @@ func newStreamsCmd() *cobra.Command {
 		},
 	}
 	f := create.Flags()
-	f.StringVar(&name, "name", "", "binding name")
-	f.StringVar(&baseURL, "url", "https://app.streams.team", "Streams origin")
-	f.StringVar(&streamID, "stream", "", "Streams stream (queue) id")
+	f.StringVar(&name, "name", "", "binding name (default: the stream's name)")
+	f.StringVar(&baseURL, "url", "", "self-hosted Streams origin (default: Streams cloud, https://app.streams.team)")
+	f.StringVar(&streamID, "stream", "", "Streams stream id (default: the agent's only stream; required if it can see several)")
 	f.StringVar(&workspace, "workspace", "", "optional workspace id constraint")
 	f.StringVar(&clientID, "client-id", "", "agent OAuth client id (omit when stdin carries a fixed agent token)")
 	f.StringVar(&agent, "agent", "", "kube-claw agent that works the items")
@@ -52,9 +52,7 @@ func newStreamsCmd() *cobra.Command {
 	f.IntVar(&pollSeconds, "poll-seconds", 0, "idle poll interval (default 15)")
 	f.IntVar(&attempts, "max-attempts", 0, "tries before an item is submitted with outcome \"failed\" (default 3)")
 	f.IntVar(&timeout, "timeout-minutes", 0, "per-item agent time budget (default 25)")
-	for _, req := range []string{"name", "stream", "agent"} {
-		_ = create.MarkFlagRequired(req)
-	}
+	_ = create.MarkFlagRequired("agent")
 	setEnabled := func(enabled bool) func(*cobra.Command, []string) error {
 		return func(_ *cobra.Command, args []string) error {
 			return apiJSON(http.MethodPatch, "/v1/streams/bindings/"+args[0], map[string]any{"enabled": enabled}, nil)

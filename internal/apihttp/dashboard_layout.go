@@ -97,6 +97,7 @@ var dashIcons = map[string]string{
 	"arrow":    `<path d="M5 12h14M13 6l6 6-6 6"/>`,
 	"copy":     `<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5.5 15H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h8.5A1.5 1.5 0 0 1 15 5v.5"/>`,
 	"alert":    `<path d="M10.3 4.2 2.8 17.5A2 2 0 0 0 4.5 20.5h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/>`,
+	"search":   `<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>`,
 	"info":     `<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>`,
 	"check":    `<path d="m5 12.5 4.5 4.5L19 7.5"/>`,
 	"plus":     `<path d="M12 5v14M5 12h14"/>`,
@@ -260,6 +261,36 @@ const dashLayoutHTML = `{{define "actions"}}{{end}}
   }
   document.addEventListener("change", syncShowWhen);
   syncShowWhen();
+  // [data-streams-lookup=<status id>]: list the streams a pasted Streams
+  // credential can work and fill the form's streamId select (the form still
+  // works without this: the server picks the agent's only stream, or asks).
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest ? e.target.closest("[data-streams-lookup]") : null;
+    if (!b) return;
+    var form = b.closest("form"), sel = form && form.elements.streamId;
+    var status = document.getElementById(b.getAttribute("data-streams-lookup"));
+    if (!sel || !status) return;
+    var body = new URLSearchParams();
+    ["clientId", "secret", "baseUrl"].forEach(function (n) { if (form.elements[n]) body.set(n, form.elements[n].value); });
+    function say(text, bad) { status.textContent = text; status.classList.toggle("help-bad", !!bad); }
+    b.disabled = true;
+    say("Asking Streams…");
+    fetch("/ui/workflows/streams-lookup", { method: "POST", body: body, credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok) { say(res.j.error || "Couldn't reach Streams.", true); return; }
+        var list = res.j.streams || [], keep = sel.value;
+        while (sel.firstChild) sel.removeChild(sel.firstChild);
+        list.forEach(function (s) {
+          var o = document.createElement("option");
+          o.value = s.id; o.textContent = s.name; o.selected = s.id === keep;
+          sel.appendChild(o);
+        });
+        say(list.length === 1 ? "Found 1 stream: " + list[0].name + "." : "Found " + list.length + " streams — choose one.");
+      })
+      .catch(function () { say("Couldn't reach Streams.", true); })
+      .then(function () { b.disabled = false; });
+  });
   document.addEventListener("click", function (e) {
     var b = e.target.closest ? e.target.closest("[data-copy]") : null;
     if (!b || !navigator.clipboard) return;

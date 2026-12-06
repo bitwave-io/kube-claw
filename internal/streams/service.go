@@ -151,15 +151,13 @@ func normalize(in *BindingInput) error {
 	in.ClientID = strings.TrimSpace(in.ClientID)
 	in.Secret = strings.TrimSpace(in.Secret)
 	in.WorkspaceID = strings.TrimSpace(in.WorkspaceID)
+	in.BaseURL = BaseURLOrDefault(in.BaseURL)
 	if in.AgentNamespace == "" {
 		in.AgentNamespace = "claw-agents"
 	}
-	switch {
-	case in.Name == "":
-		return errors.New("name is required")
-	case in.StreamID == "":
-		return errors.New("streamId is required")
-	case in.AgentName == "":
+	// Name and stream may be blank on create: the stream is discovered from
+	// the credential and names the binding (see resolveStream).
+	if in.AgentName == "" {
 		return errors.New("agent is required")
 	}
 	if in.MaxConcurrency <= 0 {
@@ -202,9 +200,13 @@ func (s *Service) CreateBinding(ctx context.Context, in BindingInput, actor stri
 	}
 	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	stream, err := c.GetStream(vctx, in.StreamID)
+	stream, err := resolveStream(vctx, c, in.StreamID)
 	if err != nil {
-		return store.StreamBinding{}, fmt.Errorf("couldn't reach the stream with this credential: %w", err)
+		return store.StreamBinding{}, err
+	}
+	in.StreamID = stream.ID
+	if in.Name == "" {
+		in.Name = stream.Name
 	}
 	ct, err := s.Cipher.Encrypt([]byte(in.Secret), []byte(credentialAD))
 	if err != nil {
@@ -231,6 +233,80 @@ func (s *Service) CreateBinding(ctx context.Context, in BindingInput, actor stri
 		return store.StreamBinding{}, err
 	}
 	return b, nil
+}
+
+// ErrNoStreams: the credential works but its agent hasn't been granted any
+// stream yet.
+var ErrNoStreams = errors.New("this agent can't see any streams yet. In Streams, open the stream's settings → Agent access and add the agent")
+
+// ChooseStreamError: the credential's agent can see several streams and none
+// was picked. Streams lists them (by name) so a caller can offer a choice.
+type ChooseStreamError struct{ Streams []Stream }
+
+func (e *ChooseStreamError) Error() string {
+	names := make([]string, 0, len(e.Streams))
+	for _, s := range e.Streams {
+		names = append(names, s.Name)
+	}
+	return fmt.Sprintf("this agent can see %d streams (%s) — pick one", len(e.Streams), strings.Join(names, ", "))
+}
+
+// friendly turns transport/auth failures into something a person can act on.
+func friendly(err error) error {
+	var ae *APIError
+	if errors.As(err, &ae) && (ae.StatusCode == 401 || ae.StatusCode == 403) {
+		return errors.New("Streams didn't accept this credential — check the client ID and secret (or agent token)")
+	}
+	return fmt.Errorf("couldn't reach Streams with this credential: %w", err)
+}
+
+// resolveStream finds the binding's stream: the named one (which the agent
+// must be able to see), or — when none is named — the agent's only stream.
+func resolveStream(ctx context.Context, c *Client, streamID string) (*Stream, error) {
+	if streamID != "" {
+		st, err := c.GetStream(ctx, streamID)
+		if err != nil {
+			if IsCode(err, "not_found") {
+				return nil, fmt.Errorf("this agent can't see stream %s. In Streams, open the stream's settings → Agent access and add the agent", streamID)
+			}
+			return nil, friendly(err)
+		}
+		return st, nil
+	}
+	all, err := c.ListStreams(ctx)
+	if err != nil {
+		return nil, friendly(err)
+	}
+	switch len(all) {
+	case 0:
+		return nil, ErrNoStreams
+	case 1:
+		return &all[0], nil
+	}
+	return nil, &ChooseStreamError{Streams: all}
+}
+
+// DiscoverStreams lists the streams a credential can work — what the console
+// shows after someone pastes an agent credential. Blank baseURL = Streams cloud.
+func (s *Service) DiscoverStreams(ctx context.Context, baseURL, clientID, secret string) ([]Stream, error) {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return nil, errors.New("paste the agent's client secret (or agent token) first")
+	}
+	c, err := NewClient(Config{BaseURL: baseURL, ClientID: strings.TrimSpace(clientID), Secret: secret, HTTPClient: s.HTTPClient})
+	if err != nil {
+		return nil, err
+	}
+	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	all, err := c.ListStreams(vctx)
+	if err != nil {
+		return nil, friendly(err)
+	}
+	if len(all) == 0 {
+		return nil, ErrNoStreams
+	}
+	return all, nil
 }
 
 // BindingPatch is a partial update: nil fields keep their current value.
@@ -296,6 +372,9 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 	if err := normalize(&in); err != nil {
 		return cur, err
 	}
+	if in.Name == "" {
+		in.Name = cur.Name
+	}
 	b := cur
 	b.Name, b.Instructions = in.Name, in.Instructions
 	b.AgentNamespace, b.AgentName = in.AgentNamespace, in.AgentName
@@ -322,15 +401,15 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 		}
 		vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		stream, err := c.GetStream(vctx, in.StreamID)
+		stream, err := resolveStream(vctx, c, in.StreamID)
 		if err != nil {
-			return cur, fmt.Errorf("couldn't reach the stream with this credential: %w", err)
+			return cur, err
 		}
 		ct, err := s.Cipher.Encrypt([]byte(secret), []byte(credentialAD))
 		if err != nil {
 			return cur, err
 		}
-		b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID = base.String(), in.StreamID, stream.Name, in.WorkspaceID
+		b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID = base.String(), stream.ID, stream.Name, in.WorkspaceID
 		b.ClientID, b.SecretCiphertext = clientID, ct
 	}
 	err = s.Store.Tx(ctx, func(tx store.Tx) error {
