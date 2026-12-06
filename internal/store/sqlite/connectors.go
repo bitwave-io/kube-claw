@@ -8,7 +8,7 @@ import (
 	"github.com/traego/kube-claw/internal/store"
 )
 
-const connectorCols = `id, name, callback_url, api_key_hash, signing_secret, agent_ns, agent_name, disabled, created_at`
+const connectorCols = `id, name, callback_url, api_key_hash, signing_secret, agent_ns, agent_name, disabled, created_at, COALESCE(created_by,'')`
 
 // CreateConnector registers an external connector.
 func (t *tx) CreateConnector(c store.Connector) error {
@@ -20,9 +20,10 @@ func (t *tx) CreateConnector(c store.Connector) error {
 		disabled = 1
 	}
 	_, err := t.tx.Exec(
-		`INSERT INTO connectors (`+connectorCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO connectors (id, name, callback_url, api_key_hash, signing_secret, agent_ns, agent_name, disabled, created_at, created_by)
+		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		c.ID, c.Name, c.CallbackURL, c.APIKeyHash, c.SigningSecret,
-		c.AgentNamespace, c.AgentName, disabled, c.CreatedAt,
+		c.AgentNamespace, c.AgentName, disabled, c.CreatedAt, c.CreatedBy,
 	)
 	if err != nil {
 		return fmt.Errorf("create connector: %w", err)
@@ -34,7 +35,7 @@ func scanConnector(s interface{ Scan(...any) error }) (store.Connector, error) {
 	var c store.Connector
 	var disabled int
 	err := s.Scan(&c.ID, &c.Name, &c.CallbackURL, &c.APIKeyHash, &c.SigningSecret,
-		&c.AgentNamespace, &c.AgentName, &disabled, &c.CreatedAt)
+		&c.AgentNamespace, &c.AgentName, &disabled, &c.CreatedAt, &c.CreatedBy)
 	if err != nil {
 		return c, err
 	}

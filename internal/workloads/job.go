@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"strings"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -58,6 +59,25 @@ func BuildRunJob(run store.Run, runnerImage, controllerURL, inputText, systemPro
 		}})
 	}
 	return buildJob(run, runnerImage, env)
+}
+
+// ApplyTaskMode configures a Job for an autonomous queue task (DESIGN.md §25):
+// the runner is told its trigger (it swaps the Slack chat persona for a task
+// persona with a submit_result tool), its turn budget, and the Job's hard
+// deadline is raised to cover that budget plus startup/settle headroom.
+func ApplyTaskMode(job *batchv1.Job, trigger string, turnTimeout time.Duration) {
+	if turnTimeout <= 0 {
+		turnTimeout = 25 * time.Minute
+	}
+	c := &job.Spec.Template.Spec.Containers[0]
+	c.Env = append(c.Env,
+		corev1.EnvVar{Name: "CLAW_TRIGGER", Value: trigger},
+		corev1.EnvVar{Name: "CLAW_TURN_TIMEOUT", Value: turnTimeout.String()},
+	)
+	deadline := int64((turnTimeout + 5*time.Minute) / time.Second)
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds < deadline {
+		job.Spec.ActiveDeadlineSeconds = &deadline
+	}
 }
 
 func buildJob(run store.Run, runnerImage string, env []corev1.EnvVar) *batchv1.Job {

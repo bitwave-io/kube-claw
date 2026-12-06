@@ -32,7 +32,10 @@ func IdentityFrom(ctx context.Context) (*Identity, bool) {
 type Identity struct {
 	Subject string // stable principal id (OIDC sub, or "admin" for basic)
 	Email   string // email claim, when the mechanism provides one
-	Via     string // which authenticator accepted the request: "basic" | "oidc"
+	Via     string // which authenticator accepted the request: "account" | "apitoken" | "oidc"
+	// Role is the console role ("admin" | "member"), resolved by the admin gate
+	// after authentication — authenticators leave it empty.
+	Role string
 }
 
 // Authenticator decides whether an incoming admin request carries a valid

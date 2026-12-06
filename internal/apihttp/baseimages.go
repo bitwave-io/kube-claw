@@ -65,20 +65,22 @@ func (s *Server) baseImagesPage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	body := `<p class=mut>Base images are the containers agents run in. Register a generic shell base for general agents and specialized images (a cloud SDK, etc.) for specialized ones; an agent references one by name. The "when to use" text helps the router pick the right agent.</p>
-<table><tr><th>Name</th><th>Image</th><th>When to use</th></tr>
-{{range .D}}<tr>
-<td><code>{{.Name}}</code></td><td><code>{{.Image}}</code></td><td class=mut>{{.Description}}</td>
-</tr>{{else}}<tr><td colspan=3 class=mut>No base images yet.</td></tr>{{end}}</table>
+	body := `{{define "actions"}}<div class=page-actions><a class="btn btn-secondary btn-sm" href="#register-image">{{icon "plus"}}Register image</a></div>{{end}}
+<p class=lede>Base images are the containers agents run in. Register a generic shell base for general agents and specialized images (a cloud SDK, etc.) for specialized ones; an agent references one by name. The "when to use" text helps the router pick the right agent.</p>
+<div class=table-wrap><table>
+<thead><tr><th>Name</th><th>Image</th><th>When to use</th></tr></thead>
+<tbody>{{range .D}}<tr>
+<td class=nowrap><code>{{.Name}}</code></td><td><code>{{.Image}}</code></td><td class=muted>{{.Description}}</td>
+</tr>{{else}}<tr><td colspan=3 class=empty>No base images yet. Register one below.</td></tr>{{end}}</tbody></table></div>
 
-<h2>Register a base image</h2>
-<form method=post action=/ui/base-images style="background:#fff;border:1px solid var(--line);border-radius:8px;padding:1rem;max-width:660px">
-<label>Name</label><br><input name=name required placeholder="e.g. default, gcloud, aws" style="width:100%"><br><br>
-<label>Image</label><br><input name=image required placeholder="REGION-docker.pkg.dev/PROJECT/REPO/kube-claw-runner-bash:TAG" style="width:100%"><br><br>
-<label>When to use</label><br><input name=description style="width:100%" placeholder="generic shell base (bash, curl); or 'Google Cloud SDK — GCP/billing queries'"><br><br>
-<button>Register</button>
+<div class=section-head id=register-image><h2>Register a base image</h2></div>
+<form method=post action=/ui/base-images class="panel panel-narrow form">
+<div class=field><label for=bi-name>Name</label><input id=bi-name name=name required placeholder="e.g. default, gcloud, aws"></div>
+<div class=field><label for=bi-image>Image</label><input id=bi-image name=image required class=mono placeholder="REGION-docker.pkg.dev/PROJECT/REPO/kube-claw-runner-bash:TAG"></div>
+<div class=field><label for=bi-desc>When to use</label><input id=bi-desc name=description placeholder="generic shell base (bash, curl); or 'Google Cloud SDK — GCP/billing queries'"></div>
+<div class=form-actions><button>Register</button></div>
 </form>`
-	s.renderDash(w, "images", "Base images", body, imgs)
+	s.renderDash(w, r, "images", "Base images", body, imgs)
 }
 
 func (s *Server) baseImagesSubmit(w http.ResponseWriter, r *http.Request) {

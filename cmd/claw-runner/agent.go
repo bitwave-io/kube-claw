@@ -76,6 +76,13 @@ type agentSession struct {
 	// a stop command.
 	claimTurn func() (runID, text string, ok bool)
 
+	// Task mode (CLAW_TRIGGER=streams): an autonomous queue work item, not a
+	// chat turn. taskSubmitted is set once submit_result succeeds; submitNudged
+	// marks the one reminder given if a turn ends without a result.
+	taskMode      bool
+	taskSubmitted bool
+	submitNudged  bool
+
 	mu   sync.Mutex // guards step + recent + the interrupt state below
 	step string     // the agent's current narrated step, surfaced by the heartbeat
 	// extraRuns holds run ids claimed mid-turn (the caller completes them — the
@@ -298,11 +305,23 @@ func newAgentSession(systemPrompt string) *agentSession {
 			notes = append(notes, "Available secret: "+d)
 		}
 	}
-	notes = append(notes,
+	taskMode := taskTrigger() != ""
+	if taskMode {
+		notes = append(notes, taskNotes()...)
+	} else {
+		notes = append(notes, chatNotes()...)
+	}
+	sys = sys + "\n\n" + strings.Join(notes, "\n")
+	return buildSession(sys, taskMode)
+}
+
+// chatNotes are the Slack-conversation persona notes (every non-task run).
+func chatNotes() []string {
+	return []string{
 		"Bash commands are killed after 90 seconds and long output is truncated — use non-interactive flags, and narrow output with grep/head/--format instead of dumping everything.",
 		"Before each slow or significant command, say in one short sentence what you're about to do. That narration is shown to the user as live progress while they wait.",
 		"You are chatting in Slack. Format replies as Slack mrkdwn: *single asterisks* for bold, _underscores_ for italic, `backticks` for code, ``` fenced blocks ``` for command output, and simple - bullets. NEVER use Markdown headers (#), **double asterisks**, or tables — they render as literal characters in Slack. Messages may arrive prefixed with the sender's Slack id (`<@U…>:`), and you can mention a user the same way.",
-		"You are ONE PARTICIPANT in a team conversation, not its owner. The humans in the thread also talk to EACH OTHER: if the latest message is addressed to another person, is two people coordinating between themselves, or otherwise needs nothing from you, reply with exactly "+noReply+" (nothing else — no formatting, no token-usage line) and no message will be posted.",
+		"You are ONE PARTICIPANT in a team conversation, not its owner. The humans in the thread also talk to EACH OTHER: if the latest message is addressed to another person, is two people coordinating between themselves, or otherwise needs nothing from you, reply with exactly " + noReply + " (nothing else — no formatting, no token-usage line) and no message will be posted.",
 		"SCOPE: do exactly what you were asked, then stop. An idea someone floats in passing (\"this could also help us consolidate X\") is context, NOT a task — do not start on it, do not draft a plan for it, and do not request credentials for it. If you think you could help with something nobody assigned you, offer it in ONE short sentence at most, and drop it unless someone explicitly says yes.",
 		"Never begin multi-step work (inventories, audits, designs, migrations) on your own initiative. Say what you would do in a sentence or two and wait for an explicit go-ahead before doing any of it.",
 		"Answer the specific question that was asked, concisely. Do not append capability menus, offers of other things you could look into, or plans for work beyond the question.",
@@ -313,9 +332,13 @@ func newAgentSession(systemPrompt string) *agentSession {
 		"IMPORTANT: if you already requested a secret and the user now says they've added it / asks you to check, call `request_secret` AGAIN with the same name — that installs the value. Do NOT use bash to look for it; the value is only pulled into the container by request_secret.",
 		"You CAN run recurring work, even though this container is ephemeral: kube-claw has a scheduler that re-invokes you at a cron time. When a user asks for something \"every day / weekly / on a schedule,\" call `create_schedule` — do NOT say you're unable to run scheduled work. The schedule you create is DISABLED until a human approves it (they get a DM + a dashboard link), so tell the user it needs their approval before it starts. Each scheduled run is a FRESH invocation with no memory of this thread, so write the schedule's `prompt` self-contained. Use `list_schedules` to see or check on your schedules. (You can propose and inspect schedules, but you cannot enable or delete them — that's a human/admin action.)",
 		"When the user wants a document they can take OUT of Slack — a design doc to hand to a coding agent, a runbook, a spec — write it as full Markdown (headers/tables are fine there; the Slack-formatting rule applies only to chat replies) and call `publish_document`. It returns a time-bound share link. In your reply, always give the link, state plainly when it expires (the tool tells you), and mention that saying \"reshare\" here gets a fresh link. If the user asks to reshare a link, call `publish_document` again with that document's `artifact_id` — or, if you don't have the id (published before your pod started), pass the OLD share link from the thread as `share_url` (works even expired), or call `list_documents` to find the id by title. Published documents are stored durably and are ALWAYS recoverable one of these ways — never regenerate a published document from scratch, and never resend its content on a reshare.",
-		"Prefer read-only commands. This is a chat thread — you may be asked follow-up questions.")
-	sys = sys + "\n\n" + strings.Join(notes, "\n")
+		"Prefer read-only commands. This is a chat thread — you may be asked follow-up questions.",
+	}
+}
 
+// buildSession assembles the session's model, tools, and controller binding
+// around a finished system prompt.
+func buildSession(sys string, taskMode bool) *agentSession {
 	model := anthropic.ModelClaudeOpus4_8
 	if m := os.Getenv("CLAW_MODEL"); m != "" {
 		model = anthropic.Model(m)
@@ -440,14 +463,19 @@ func newAgentSession(systemPrompt string) *agentSession {
 		Description: anthropic.String("List your own recurring schedules (cron, prompt, channel, and whether each is enabled or still awaiting approval). Read-only. Use it to answer \"what do I have scheduled?\" or to check whether a schedule you proposed has been approved."),
 		InputSchema: anthropic.ToolInputSchemaParam{Properties: map[string]any{}},
 	}
+	tools := []anthropic.ToolUnionParam{{OfTool: &bashTool}, {OfTool: &reqSecretTool}, {OfTool: &publishDocTool},
+		{OfTool: &listDocsTool}, {OfTool: &registerSecretTool}, {OfTool: &announceChanTool},
+		{OfTool: &createScheduleTool}, {OfTool: &listSchedulesTool}, {OfTool: &switchModelTool}}
+	if taskMode {
+		tools = taskTools(tools)
+	}
 	return &agentSession{
-		client:   anthropic.NewClient(), // reads ANTHROPIC_API_KEY
-		model:    model,
-		envModel: model,
-		sys:      sys,
-		tools: []anthropic.ToolUnionParam{{OfTool: &bashTool}, {OfTool: &reqSecretTool}, {OfTool: &publishDocTool},
-			{OfTool: &listDocsTool}, {OfTool: &registerSecretTool}, {OfTool: &announceChanTool},
-			{OfTool: &createScheduleTool}, {OfTool: &listSchedulesTool}, {OfTool: &switchModelTool}},
+		client:        anthropic.NewClient(), // reads ANTHROPIC_API_KEY
+		model:         model,
+		envModel:      model,
+		sys:           sys,
+		tools:         tools,
+		taskMode:      taskMode,
 		controllerURL: os.Getenv("CLAW_CONTROLLER_URL"),
 		runID:         os.Getenv("CLAW_RUN_ID"),
 		agentName:     os.Getenv("CLAW_AGENT_NAME"),
@@ -678,6 +706,14 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 				case "list_schedules":
 					s.setStep("Listing schedules…")
 					result = s.listSchedules(tctx)
+				case "submit_result":
+					var in struct {
+						Output  json.RawMessage `json:"output"`
+						Outcome string          `json:"outcome"`
+					}
+					_ = json.Unmarshal(raw, &in)
+					s.setStep("Submitting the result to Streams…")
+					result = s.submitResult(tctx, in.Output, in.Outcome)
 				default: // bash
 					var in struct {
 						Command string `json:"command"`
@@ -745,6 +781,14 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 		}
 		if texts := s.takeInterrupts(); len(texts) > 0 {
 			injectStale(texts)
+			startWatcher()
+			continue
+		}
+		// A queue task that ends without recording a result gets ONE reminder;
+		// after that the controller settles it (retry or route to a human).
+		if s.taskMode && !s.taskSubmitted && !s.submitNudged {
+			s.submitNudged = true
+			s.messages = append(s.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(submitNudge)))
 			startWatcher()
 			continue
 		}

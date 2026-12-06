@@ -98,7 +98,7 @@ func turn(sess *agentSession, runID, input string) string {
 	// Attribute this turn's callbacks (progress, secret requests, published
 	// artifacts) to the run being served, not the pod's first run.
 	sess.setRunID(runID)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), turnTimeout())
 	defer cancel()
 	ans, err := sess.turn(ctx, input)
 	if err != nil {

@@ -156,6 +156,9 @@ type Tx interface {
 	GetChannelConfig(channel string) (ChannelConfig, error)
 	// ListChannelConfigs returns all configured channels.
 	ListChannelConfigs() ([]ChannelConfig, error)
+	// DeleteChannelConfig removes a channel's config (the bot stops answering
+	// there unless an install default applies).
+	DeleteChannelConfig(channel string) error
 
 	// --- connectors (external message sources, DESIGN.md connector plane) ---
 
@@ -275,6 +278,24 @@ type Tx interface {
 	TouchAPIToken(id, at string) error
 	// RevokeAPIToken marks a token revoked.
 	RevokeAPIToken(id string) error
+	// SetUserRole sets a local account's role (RoleAdmin | RoleMember).
+	SetUserRole(name, role string) error
+
+	// --- single sign-on people (recorded at first sign-in, for roles) ---
+
+	// GetSSOUser returns an SSO person by (lowercased) email, or ErrNotFound.
+	GetSSOUser(email string) (SSOUser, error)
+	// CreateSSOUser records a first sign-in; a no-op if the email exists.
+	CreateSSOUser(u SSOUser) error
+	// TouchSSOUser updates an SSO person's subject and last-seen time.
+	TouchSSOUser(email, subject, at string) error
+	// SetSSOUserRole sets an SSO person's role.
+	SetSSOUserRole(email, role string) error
+	// ListSSOUsers returns everyone who has signed in with SSO, by email.
+	ListSSOUsers() ([]SSOUser, error)
+	// DeleteSSOUser forgets an SSO person (they are re-recorded with the
+	// default role if they sign in again).
+	DeleteSSOUser(email string) error
 
 	// GetOIDCConfig returns the single OIDC config row, or ErrNotFound.
 	GetOIDCConfig() (OIDCConfig, error)
@@ -292,6 +313,31 @@ type Tx interface {
 	ListSchedules() ([]Schedule, error)
 	// DeleteSchedule removes a schedule.
 	DeleteSchedule(id string) error
+
+	// --- Streams work-queue bindings (DESIGN.md §25) ---
+
+	// SetStreamBinding creates or replaces a binding (all columns).
+	SetStreamBinding(b StreamBinding) error
+	// GetStreamBinding returns a binding by id, or ErrNotFound.
+	GetStreamBinding(id string) (StreamBinding, error)
+	// ListStreamBindings returns all bindings, newest first.
+	ListStreamBindings() ([]StreamBinding, error)
+	// DeleteStreamBinding removes a binding (its task rows are kept for audit).
+	DeleteStreamBinding(id string) error
+	// SetStreamBindingStatus records the dispatcher's last poll time and error
+	// without touching the operator-owned columns.
+	SetStreamBindingStatus(id, lastPollAt, lastError string) error
+
+	// CreateStreamTask records a claimed work item and the run serving it.
+	CreateStreamTask(t StreamTask) error
+	// GetStreamTask returns the task served by a run, or ErrNotFound.
+	GetStreamTask(runID string) (StreamTask, error)
+	// UpdateStreamTask replaces a task's mutable columns (status, lease, error).
+	UpdateStreamTask(t StreamTask) error
+	// ListStreamTasks returns a binding's tasks (status "" = any), newest first.
+	ListStreamTasks(bindingID, status string, limit int) ([]StreamTask, error)
+	// CountStreamTasks counts a binding's tasks in a status.
+	CountStreamTasks(bindingID, status string) (int, error)
 }
 
 // Well-known settings keys (the settings table is a KV; these are the keys the
@@ -312,6 +358,9 @@ const (
 	// SettingRemindAfter is an RFC3339 time before which the upgrade prompt is
 	// suppressed ("Remind me later").
 	SettingRemindAfter = "upgrade_remind_after"
+	// SettingSSODefaultRole is the role a person gets the first time they sign
+	// in with SSO (RoleAdmin | RoleMember). Unset = admin, the pre-role behavior.
+	SettingSSODefaultRole = "auth.sso_default_role"
 )
 
 // Schedule is a cron-triggered agent invocation: at each cron occurrence the
@@ -325,10 +374,75 @@ type Schedule struct {
 	Prompt         string `json:"prompt"`  // the input given to the agent each run
 	Channel        string `json:"channel"` // Slack channel id to post the answer to
 	Enabled        bool   `json:"enabled"`
+	CreatedBy      string `json:"createdBy,omitempty"` // console user who made it ("" = agent/CLI/legacy)
 	LastRunAt      string `json:"lastRunAt,omitempty"`
 	NextRunAt      string `json:"nextRunAt,omitempty"`
 	CreatedAt      string `json:"createdAt"`
 }
+
+// StreamBinding connects one Streams work queue ("stream") to a kube-claw
+// agent: the dispatcher claims queued work items with the binding's agent
+// credential and launches one run per item, up to MaxConcurrency at a time
+// (DESIGN.md §25). The credential (an OAuth client secret, or a fixed agent
+// bearer token when ClientID is empty) is AEAD-encrypted at rest and never
+// serialized.
+type StreamBinding struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	BaseURL     string `json:"baseUrl"`              // Streams origin, e.g. https://app.streams.team
+	StreamID    string `json:"streamId"`             // the Streams queue/stream id
+	StreamName  string `json:"streamName,omitempty"` // display name, read at creation
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	// ClientID is the agent's OAuth client id; "" means SecretCiphertext holds a
+	// fixed bearer token instead of a client secret.
+	ClientID         string `json:"clientId,omitempty"`
+	SecretCiphertext []byte `json:"-"`
+	AgentNamespace   string `json:"agentNamespace"`
+	AgentName        string `json:"agentName"`
+	// Instructions are appended to every task prompt for this queue.
+	Instructions   string `json:"instructions,omitempty"`
+	MaxConcurrency int    `json:"maxConcurrency"` // concurrent runs (>=1)
+	PollSeconds    int    `json:"pollSeconds"`    // idle claim-poll interval
+	MaxAttempts    int    `json:"maxAttempts"`    // tries before a task is submitted as failed
+	TimeoutMinutes int    `json:"timeoutMinutes"` // per-task agent time budget
+	Enabled        bool   `json:"enabled"`
+	LastPollAt     string `json:"lastPollAt,omitempty"`
+	LastError      string `json:"lastError,omitempty"`
+	CreatedBy      string `json:"createdBy,omitempty"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+// StreamTask is one claimed Streams work item and the run serving it. The
+// lease token is the Streams reservation secret: AEAD-encrypted, never
+// serialized, and never handed to the agent pod — the controller submits.
+type StreamTask struct {
+	RunID       string `json:"runId"`
+	BindingID   string `json:"bindingId"`
+	ItemID      string `json:"itemId"`
+	Title       string `json:"title"`
+	ExternalKey string `json:"externalKey,omitempty"`
+	// Status: claimed (in flight) | submitted | released | failed | lost.
+	Status          string `json:"status"`
+	LeaseCiphertext []byte `json:"-"`
+	Generation      int    `json:"generation"`
+	LeaseExpiresAt  string `json:"leaseExpiresAt,omitempty"`
+	LeaseSeconds    int    `json:"leaseSeconds"`
+	OutputSchema    string `json:"outputSchema,omitempty"` // pinned item contract (JSON)
+	Outcome         string `json:"outcome,omitempty"`
+	Error           string `json:"error,omitempty"`
+	CreatedAt       string `json:"createdAt"`
+	UpdatedAt       string `json:"updatedAt"`
+}
+
+// Stream task statuses.
+const (
+	StreamTaskClaimed   = "claimed"
+	StreamTaskSubmitted = "submitted"
+	StreamTaskReleased  = "released"
+	StreamTaskFailed    = "failed"
+	StreamTaskLost      = "lost"
+)
 
 // Connector is a registered external message source (a SaaS integration, a
 // gateway service, a web-chat backend). It POSTs inbound messages to its ingest
@@ -345,6 +459,7 @@ type Connector struct {
 	AgentName      string `json:"agentName"`
 	Disabled       bool   `json:"disabled"`
 	CreatedAt      string `json:"createdAt"`
+	CreatedBy      string `json:"createdBy,omitempty"`
 }
 
 // ChannelConfig is per-Slack-channel bot behavior, set via the onboarding flow
@@ -357,6 +472,7 @@ type ChannelConfig struct {
 	MentionRequired bool // true = only @mentions trigger; false = active participant
 	ThreadOnly      bool // true = reply only in threads; false = may reply in-channel
 	UpdatedAt       string
+	CreatedBy       string // console user who made it ("" = Slack onboarding/legacy)
 }
 
 // Prompt is an editable system prompt for an agent (DESIGN.md §agent-loop). It
@@ -534,8 +650,37 @@ type User struct {
 	Name         string `json:"name"`
 	PasswordHash string `json:"-"` // bcrypt; never serialized
 	Disabled     bool   `json:"disabled"`
+	Role         string `json:"role"` // RoleAdmin | RoleMember ("" reads as admin)
 	CreatedAt    string `json:"createdAt"`
 	UpdatedAt    string `json:"updatedAt"`
+}
+
+// Console roles. Admins run the install (secrets, models, images, users,
+// approvals, settings); members build and run agents and workflows from the
+// building blocks admins provide, and may change only what they created.
+const (
+	RoleAdmin  = "admin"
+	RoleMember = "member"
+)
+
+// NormalizeRole maps a stored role to RoleAdmin/RoleMember. Empty (rows that
+// predate roles) reads as admin, preserving pre-role behavior.
+func NormalizeRole(r string) string {
+	if r == RoleMember {
+		return RoleMember
+	}
+	return RoleAdmin
+}
+
+// SSOUser is a person who signed in through OIDC single sign-on. Recorded at
+// first sign-in with the install's default SSO role so admins can promote or
+// demote them.
+type SSOUser struct {
+	Email     string `json:"email"` // lowercased; the key
+	Subject   string `json:"subject"`
+	Role      string `json:"role"`
+	FirstSeen string `json:"firstSeen"`
+	LastSeen  string `json:"lastSeen"`
 }
 
 // APIToken is a per-account bearer credential for the CLI/CI. TokenHash is the

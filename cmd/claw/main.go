@@ -34,7 +34,7 @@ func newRootCmd() *cobra.Command {
 		def = "http://localhost:8444"
 	}
 	root.PersistentFlags().StringVar(&controllerURL, "controller-url", def, "controller admin API base URL")
-	root.AddCommand(newSecretCmd(), newRunCmd(), newRunsCmd(), newAgentsCmd(), newBaseImageCmd(), newPromptCmd(), newScheduleCmd(), newSettingsCmd(), newUpgradeCmd(), newUsersCmd(), newTokensCmd())
+	root.AddCommand(newSecretCmd(), newRunCmd(), newRunsCmd(), newAgentsCmd(), newBaseImageCmd(), newPromptCmd(), newScheduleCmd(), newSettingsCmd(), newUpgradeCmd(), newUsersCmd(), newTokensCmd(), newStreamsCmd())
 	return root
 }
 

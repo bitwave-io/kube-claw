@@ -10,6 +10,7 @@ import (
 
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/traego/kube-claw/internal/apihttp/uiassets"
 	"github.com/traego/kube-claw/internal/artifacts"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
@@ -60,16 +61,36 @@ func (s *UIServer) Start(ctx context.Context) error {
 	return nil
 }
 
-var intakeForm = template.Must(template.New("intake").Parse(`<!doctype html>
-<html><head><meta charset="utf-8"><title>kube-claw secret intake</title></head>
-<body style="font-family:system-ui;max-width:40rem;margin:3rem auto">
-<h2>Submit secret value</h2>
-<p>This is a one-time link. The value is encrypted and never echoed back.</p>
-<form method="POST" action="/ui/secret-intake/{{.Token}}">
-  <textarea name="value" rows="10" style="width:100%" placeholder="paste secret value"></textarea>
-  <p><button type="submit">Submit</button></p>
+// standaloneHead opens a session-less page (this listener has no stylesheet
+// route): the shared standalone sheet and the mascot are inlined. Both are
+// compile-time embedded assets, never user input.
+func standaloneHead(title string) string {
+	return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex,nofollow">
+<title>` + title + ` · kube-claw</title>
+<style>` + uiassets.StandaloneCSS() + `</style></head><body>
+<div class="sa-wrap wide"><div class="sa-brand"><img src="` + uiassets.MarkDataURI + `" alt="" width="32" height="32">kube-claw</div>`
+}
+
+var intakeForm = template.Must(template.New("intake").Parse(standaloneHead("Submit a secret") + `
+<form class="sa-card" method="POST" action="/ui/secret-intake/{{.Token}}">
+<h1>Submit secret value</h1>
+<p class="sa-sub">This is a one-time link. The value is encrypted and never echoed back.</p>
+<label for="value">Secret value</label>
+<textarea id="value" name="value" rows="10" placeholder="paste secret value" autocomplete="off" spellcheck="false" autofocus></textarea>
+<button type="submit">Submit securely</button>
 </form>
-</body></html>`))
+<p class="sa-note">After submitting, this link stops working.</p>
+</div></body></html>`))
+
+var intakeStored = standaloneHead("Secret stored") + `
+<div class="sa-card sa-center">
+<div class="sa-ok"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></div>
+<h1>Stored.</h1>
+<p class="sa-sub">The secret was encrypted and saved. This link is now spent.</p>
+</div>
+</div></body></html>`
 
 func (s *UIServer) form(w http.ResponseWriter, r *http.Request) {
 	// Do not validate the token on GET (avoid consuming it / leaking validity to
@@ -97,8 +118,7 @@ func (s *UIServer) submit(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, `<!doctype html><body style="font-family:system-ui;max-width:40rem;margin:3rem auto">`+
-			`<h2>Stored.</h2><p>The secret was encrypted and saved. This link is now spent.</p></body>`)
+		fmt.Fprint(w, intakeStored)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrTokenUsed), errors.Is(err, store.ErrTokenExpired):
 		// Generic 404 for all three — no oracle distinguishing unknown/used/expired.
 		http.Error(w, "invalid or expired link", http.StatusNotFound)

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/traego/kube-claw/internal/apihttp/uiassets"
 )
 
 const (
@@ -131,28 +133,27 @@ func (a *accountAuthenticator) renderLogin(w http.ResponseWriter, r *http.Reques
 // user doesn't exist so the timing profile matches a real (failed) login.
 const dummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
+// loginTmpl is served before any session exists, so it can't load the gated
+// dashboard stylesheet: the shared standalone sheet and the mascot are inlined
+// (embedded assets, never user input).
 var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
-<html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Sign in — kube-claw</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#f6f7f9;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
-.card{background:#fff;padding:2rem;border-radius:10px;box-shadow:0 1px 6px rgba(0,0,0,.1);width:320px}
-h1{font-size:1.2rem;margin:0 0 1rem}
-label{display:block;font-size:.85rem;color:#444;margin:.6rem 0 .2rem}
-input{width:100%;padding:.5rem;border:1px solid #ccc;border-radius:5px;box-sizing:border-box}
-button{margin-top:1rem;width:100%;padding:.55rem;background:#2557d6;color:#fff;border:0;border-radius:5px;font-size:1rem;cursor:pointer}
-.err{background:#fde8e8;color:#c5221f;padding:.5rem;border-radius:5px;font-size:.85rem;margin-bottom:.6rem}
-.oidc{margin-top:1rem;text-align:center;font-size:.9rem}
-</style></head><body>
-<form class=card method=post action="/ui/login">
-<h1>kube-claw admin</h1>
-{{if .Error}}<div class=err>{{.Error}}</div>{{end}}
+<html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=color-scheme content="light dark"><meta name=robots content="noindex,nofollow">
+<title>Sign in · kube-claw</title>
+<style>` + uiassets.StandaloneCSS() + `</style></head><body>
+<div class=sa-wrap>
+<div class=sa-brand><img src="` + uiassets.MarkDataURI + `" alt="" width=32 height=32>kube-claw</div>
+<form class=sa-card method=post action="/ui/login">
+<h1>Sign in</h1>
+<p class=sa-sub>Admin console for this kube-claw install.</p>
+{{if .Error}}<div class=sa-err role=alert>{{.Error}}</div>{{end}}
 <input type=hidden name=next value="{{.Next}}">
-<label>Username</label><input name=username autofocus autocomplete=username>
-<label>Password</label><input name=password type=password autocomplete=current-password>
+<label for=username>Username</label><input id=username name=username autofocus autocomplete=username>
+<label for=password>Password</label><input id=password name=password type=password autocomplete=current-password>
 <button type=submit>Sign in</button>
-{{if .OIDC}}<div class=oidc><a href="/admin/auth/login">Sign in with SSO</a></div>{{end}}
-</form></body></html>`))
+{{if .OIDC}}<div class=sa-alt>or</div><a class=sa-sso href="/admin/auth/login">Sign in with SSO</a>{{end}}
+</form>
+</div></body></html>`))
 
 func urlQueryEscape(s string) string {
 	// tiny inline escape for the next= path (avoids importing net/url just here)

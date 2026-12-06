@@ -68,82 +68,94 @@ func (s *Server) modelsPage(w http.ResponseWriter, r *http.Request) {
 		Models    []modelRow
 		Providers []provRowV
 	}{models, providers}
-	body := `<p class=mut>The models agents can run on. The <b>default</b> serves every conversation
-unless a thread switches ("use gpt5 for this") via the agent's <code>switch_model</code> tool —
+	body := `{{define "actions"}}<div class=page-actions><a class="btn btn-secondary btn-sm" href="#add-model">{{icon "plus"}}Add model</a></div>{{end}}
+<p class=lede>The models agents can run on. The <b>default</b> serves every conversation
+unless a thread switches ("use gpt5 for this") via the agent's <code>switch_model</code> tool;
 only <b>enabled</b> models are reachable from chat. Register a <b>provider</b> to pull its whole
-catalog automatically (refreshed periodically); disable the individual models you don't want.
+catalog automatically, then disable the individual models you don't want.
 Add a model by hand for local/self-hosted endpoints.</p>
 
-<h2>Providers</h2>
-<p class=mut>Connect a provider by pasting its API key — kube-claw pulls its model catalog
-automatically (refreshed periodically) and encrypts the key at rest. Keys are write-only;
-they're never shown again.</p>
-<table><tr><th>Provider</th><th>Key</th><th>Last synced</th><th>Status</th><th></th></tr>
-{{range .D.Providers}}<tr>
-<td><b>{{.Label}}</b>{{if and .Configured (not .Enabled)}} <span class=mut>(disabled)</span>{{end}}{{if .BaseURL}}<br><span class=mut style="font-size:.85em">{{.BaseURL}}</span>{{end}}</td>
-<td class=mut>{{if .HasKey}}<span class=pill Succeeded>set</span>{{else}}—{{end}}</td>
-<td class=mut>{{if .LastSyncedAt}}{{.LastSyncedAt}}{{else}}never{{end}}</td>
-<td class=mut>{{if .LastSyncError}}<span style="color:#c5221f">{{.LastSyncError}}</span>{{else if .Configured}}ok{{else}}not set up{{end}}</td>
-<td style="display:flex;gap:.4rem;align-items:flex-start">
+<div class=section-head><h2>Providers</h2></div>
+<p class=section-note>Connect a provider by pasting its API key. kube-claw pulls its model catalog
+automatically (refreshed periodically) and encrypts the key at rest. Keys are write-only and never shown again.</p>
+<div class=table-wrap><table>
+<thead><tr><th>Provider</th><th>Key</th><th>Last synced</th><th>Status</th><th></th></tr></thead>
+<tbody>{{range .D.Providers}}<tr>
+<td class=nowrap><div class=cell-stack><span><b>{{.Label}}</b>{{if and .Configured (not .Enabled)}} <span class=badge>disabled</span>{{end}}</span>{{if .BaseURL}}<span class="cell-sub mono">{{.BaseURL}}</span>{{end}}</div></td>
+<td>{{if .HasKey}}<span class=pill data-state=set>set</span>{{else}}<span class=faint>—</span>{{end}}</td>
+<td class=nowrap>{{if .LastSyncedAt}}{{template "ts" .LastSyncedAt}}{{else}}<span class=faint>never</span>{{end}}</td>
+<td>{{if .LastSyncError}}<span class="text-bad small">{{.LastSyncError}}</span>{{else if .Configured}}<span class=pill data-state=ok>ok</span>{{else}}<span class=faint>not set up</span>{{end}}</td>
+<td class=actions><div class=cell-actions>
 {{if .Configured}}
-<form method=post action=/ui/models style=margin:0>
+<form method=post action=/ui/models>
 <input type=hidden name=action value=provider-sync><input type=hidden name=name value="{{.Kind}}">
-<button>Refresh now</button></form>
-<form method=post action=/ui/models style=margin:0 onsubmit="return confirm('Remove the {{.Label}} key and all its models?')">
+<button class="btn-secondary btn-sm">Refresh now</button></form>
+<form method=post action=/ui/models onsubmit="return confirm('Remove the {{.Label}} key and all its models?')">
 <input type=hidden name=action value=provider-delete><input type=hidden name=name value="{{.Kind}}">
-<button style="background:#c5221f;border-color:#c5221f">Remove</button></form>
+<button class="btn-danger btn-sm">Remove</button></form>
 {{end}}
-<details style=margin:0><summary style="cursor:pointer;display:inline-block;padding:.3rem .6rem;border:1px solid #ccc;border-radius:4px">{{if .Configured}}Update key{{else}}Set up{{end}}</summary>
-<form method=post action=/ui/models style="margin:.5rem 0;padding:.6rem;border:1px solid #eee;border-radius:4px">
+<details class=disclosure><summary>{{if .Configured}}Update key{{else}}Set up{{end}}</summary>
+<form method=post action=/ui/models class="disclosure-body form">
 <input type=hidden name=action value=provider-upsert>
 <input type=hidden name=name value="{{.Kind}}"><input type=hidden name=kind value="{{.Kind}}">
 <input type=hidden name=enabled value=1>
-<label>API key <input name=apiKey type=password placeholder="paste key" required autocomplete=off> <span class=mut>get one at {{.KeyHint}}</span></label><br>
-<label>Gateway URL <input name=baseUrl placeholder="blank = {{.Label}} default" value="{{.BaseURL}}"> <span class=mut>only for a self-hosted proxy / gateway</span></label><br>
-<button type=submit>{{if .Configured}}Update{{else}}Connect{{end}} {{.Label}}</button>
+<div class=field><label>API key</label><input name=apiKey type=password placeholder="paste key" required autocomplete=off>
+<div class=help>Get one at {{.KeyHint}}</div></div>
+<div class=field><label>Gateway URL</label><input name=baseUrl placeholder="blank = {{.Label}} default" value="{{.BaseURL}}">
+<div class=help>Only for a self-hosted proxy / gateway.</div></div>
+<div class=form-actions><button type=submit class=btn-sm>{{if .Configured}}Update{{else}}Connect{{end}} {{.Label}}</button></div>
 </form></details>
-</td>
-</tr>{{end}}</table>
+</div></td>
+</tr>{{end}}</tbody></table></div>
 
-<h2>Models</h2>
-<table><tr><th>Name</th><th>Enabled</th><th>Source</th><th>Provider</th><th>Model id</th><th>Endpoint</th><th>Key</th><th>Max out</th><th>Notes</th><th></th></tr>
-{{range .D.Models}}<tr>
-<td><code>{{.Name}}</code>{{if .IsDefault}} <span class=pill Succeeded>default</span>{{end}}</td>
-<td>{{if .Enabled}}yes{{else}}<span class=mut>no</span>{{end}}</td>
-<td class=mut>{{if .ProviderName}}{{.ProviderName}}{{else}}manual{{end}}</td>
-<td>{{.Provider}}</td><td><code>{{.ModelID}}</code></td>
-<td class=mut>{{if .BaseURL}}{{.BaseURL}}{{else}}provider default{{end}}</td>
-<td class=mut>{{if .HasKey}}set{{else if .ProviderName}}via provider{{else}}—{{end}}</td>
-<td class=mut>{{if .MaxTokens}}{{.MaxTokens}}{{else}}—{{end}}</td>
-<td class=mut>{{.Notes}}</td>
-<td style="display:flex;gap:.4rem">
-{{if not .IsDefault}}<form method=post action=/ui/models style=margin:0>
+<div class=section-head><h2>Models</h2></div>
+<div class="table-wrap tall"><table>
+<thead><tr><th>Name</th><th>Enabled</th><th>Provider</th><th>Model id</th><th>Endpoint / key</th><th class=num>Max out</th><th>Notes</th><th></th></tr></thead>
+<tbody>{{range .D.Models}}<tr>
+<td class=nowrap><code>{{.Name}}</code>{{if .IsDefault}} <span class="badge badge-accent">default</span>{{end}}</td>
+<td>{{if .Enabled}}<span class=pill data-state=enabled>yes</span>{{else}}<span class=faint>no</span>{{end}}</td>
+<td class=nowrap><div class=cell-stack><span>{{.Provider}}</span><span class=cell-sub>{{if .ProviderName}}synced from {{.ProviderName}}{{else}}manual{{end}}</span></div></td>
+<td class=nowrap><code>{{.ModelID}}</code></td>
+<td><div class=cell-stack>{{if .BaseURL}}<span class="mono small">{{.BaseURL}}</span>{{else}}<span class="muted small">provider default</span>{{end}}
+<span class=cell-sub>key: {{if .HasKey}}set{{else if .ProviderName}}via provider{{else}}none{{end}}</span></div></td>
+<td class="num muted">{{if .MaxTokens}}{{.MaxTokens}}{{else}}<span class=faint>—</span>{{end}}</td>
+<td class="muted small"><span class="clamp-2 notes">{{.Notes}}</span></td>
+<td class="actions actions-wrap"><div class=cell-actions>
+{{if not .IsDefault}}<form method=post action=/ui/models>
 <input type=hidden name=action value=default><input type=hidden name=name value="{{.Name}}">
-<button>Make default</button></form>{{end}}
-<form method=post action=/ui/models style=margin:0>
+<button class="btn-secondary btn-sm">Make default</button></form>{{end}}
+<form method=post action=/ui/models>
 <input type=hidden name=action value=enabled><input type=hidden name=name value="{{.Name}}">
 <input type=hidden name=enabled value="{{if .Enabled}}0{{else}}1{{end}}">
-<button>{{if .Enabled}}Disable{{else}}Enable{{end}}</button></form>
-<form method=post action=/ui/models style=margin:0 onsubmit="return confirm('Delete model {{.Name}}?')">
+<button class="btn-secondary btn-sm">{{if .Enabled}}Disable{{else}}Enable{{end}}</button></form>
+<form method=post action=/ui/models onsubmit="return confirm('Delete model {{.Name}}?')">
 <input type=hidden name=action value=delete><input type=hidden name=name value="{{.Name}}">
-<button style="background:#c5221f;border-color:#c5221f">Delete</button></form>
-</td>
-</tr>{{else}}<tr><td colspan=10 class=mut>No models registered — agents run on the legacy env config
-(ANTHROPIC_API_KEY / CLAW_MODEL) until a provider is synced or a model is added here.</td></tr>{{end}}</table>
-<h3>Add or update a model (manual / local)</h3>
-<form method=post action=/ui/models>
+<button class="btn-danger btn-sm">Delete</button></form>
+</div></td>
+</tr>{{else}}<tr><td colspan=8 class=empty>No models registered. Agents run on the legacy env config
+(<code>ANTHROPIC_API_KEY</code> / <code>CLAW_MODEL</code>) until a provider is synced or a model is added here.</td></tr>{{end}}</tbody></table></div>
+
+<div class=section-head id=add-model><h2>Add or update a model</h2></div>
+<p class=section-note>For local and self-hosted endpoints (vLLM, Ollama, a gateway), or to override a synced model.</p>
+<form method=post action=/ui/models class="panel panel-narrow form">
 <input type=hidden name=action value=upsert>
-<label>Name <input name=name placeholder="local-llama" required> <span class=mut>the handle users type in chat — no spaces</span></label><br>
-<label>Provider <select name=provider><option value=anthropic>anthropic</option><option value=openai>openai (or compatible)</option></select></label><br>
-<label>Model id <input name=modelId placeholder="llama-3.3-70b" required></label><br>
-<label>Base URL <input name=baseUrl placeholder="https://my-vllm.internal/v1"> <span class=mut>blank = provider default; self-hosted endpoints go here</span></label><br>
-<label>API key <input name=apiKey type=password placeholder="write-only"> <span class=mut>blank keeps the existing key (or keyless)</span></label><br>
-<label>Max output tokens <input name=maxTokens placeholder="8192"> <span class=mut>blank = provider default; set when the model's context is smaller than 32k</span></label><br>
-<label>Notes <input name=notes placeholder="when to use this model — shown to agents when listing"></label><br>
-<label><input type=checkbox name=default value=1> make this the default</label><br>
-<button type=submit>Save model</button>
+<div class=form-grid>
+<div class=field><label for=m-name>Name</label><input id=m-name name=name placeholder="local-llama" required>
+<div class=help>The handle users type in chat. No spaces.</div></div>
+<div class=field><label for=m-provider>Provider</label><select id=m-provider name=provider><option value=anthropic>anthropic</option><option value=openai>openai (or compatible)</option></select></div>
+<div class=field><label for=m-id>Model id</label><input id=m-id name=modelId placeholder="llama-3.3-70b" required class=mono></div>
+<div class=field><label for=m-max>Max output tokens</label><input id=m-max name=maxTokens placeholder="8192" inputmode=numeric>
+<div class=help>Blank = provider default. Set when the model's context is smaller than 32k.</div></div>
+<div class="field span-2"><label for=m-url>Base URL</label><input id=m-url name=baseUrl placeholder="https://my-vllm.internal/v1" class=mono>
+<div class=help>Blank = provider default; self-hosted endpoints go here.</div></div>
+<div class="field span-2"><label for=m-key>API key</label><input id=m-key name=apiKey type=password placeholder="write-only" autocomplete=off>
+<div class=help>Blank keeps the existing key (or keyless).</div></div>
+<div class="field span-2"><label for=m-notes>Notes</label><input id=m-notes name=notes placeholder="when to use this model (shown to agents when listing)"></div>
+</div>
+<label class=check><input type=checkbox name=default value=1> Make this the default</label>
+<div class=form-actions><button type=submit>Save model</button></div>
 </form>`
-	s.renderDash(w, "models", "Models", body, data)
+	s.renderDash(w, r, "models", "Models", body, data)
 }
 
 func (s *Server) modelsSubmit(w http.ResponseWriter, r *http.Request) {

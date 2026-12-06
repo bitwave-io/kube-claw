@@ -24,6 +24,7 @@ import (
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
+	"github.com/traego/kube-claw/internal/streams"
 	"github.com/traego/kube-claw/internal/workloads"
 )
 
@@ -369,6 +370,19 @@ func (e *Engine) launch(ctx context.Context, run store.Run, agent *clawv1alpha1.
 		idle = "5m"
 	}
 	job := workloads.BuildRunJob(run, image, e.ControllerURL, inputText(run.Input), prompt, resolveModel(agent), e.AnthropicSecret, idle)
+	// A Streams work item runs as an autonomous task: task persona +
+	// submit_result tool, and the binding's time budget instead of the chat
+	// turn's (DESIGN.md §25).
+	if bid := streams.SourceBindingID(run.Source); bid != "" {
+		timeout := time.Duration(streams.DefaultTimeoutMinutes) * time.Minute
+		_ = e.Store.Tx(ctx, func(tx store.Tx) error {
+			if b, err := tx.GetStreamBinding(bid); err == nil && b.TimeoutMinutes > 0 {
+				timeout = time.Duration(b.TimeoutMinutes) * time.Minute
+			}
+			return nil
+		})
+		workloads.ApplyTaskMode(job, "streams", timeout)
+	}
 	if err := e.K8s.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
 		lg.Error(err, "create job")
 		return
