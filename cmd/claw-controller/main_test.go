@@ -21,7 +21,7 @@ func TestRoutableAgents_SkipsDisabled(t *testing.T) {
 		aws,
 		{ObjectMeta: metav1.ObjectMeta{Name: "gcp-ops", Namespace: "claw-agents"},
 			Spec: clawv1alpha1.AgentSpec{Model: &clawv1alpha1.ModelSpec{SystemPrompt: long}}},
-	})
+	}, nil)
 	if len(got) != 2 || got[0].Name != "general" || got[1].Name != "gcp-ops" {
 		t.Fatalf("routable = %+v, want general + gcp-ops", got)
 	}
@@ -30,8 +30,20 @@ func TestRoutableAgents_SkipsDisabled(t *testing.T) {
 	}
 	// Annotation values other than "true" don't disable.
 	aws.Annotations[clawv1alpha1.AnnotationDisabled] = "false"
-	if len(routableAgents([]clawv1alpha1.Agent{aws})) != 1 {
+	if len(routableAgents([]clawv1alpha1.Agent{aws}, nil)) != 1 {
 		t.Fatal(`only "true" should disable an agent`)
+	}
+}
+
+// An agent that holds a private secret is never offered to the Slack
+// classifier: anyone who can message it could ask it for the value.
+func TestRoutableAgents_SkipsPrivateSecretHolders(t *testing.T) {
+	got := routableAgents([]clawv1alpha1.Agent{
+		{ObjectMeta: metav1.ObjectMeta{Name: "general", Namespace: "claw-agents"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "billing", Namespace: "claw-agents"}},
+	}, map[string]int{"billing": 1})
+	if len(got) != 1 || got[0].Name != "general" {
+		t.Fatalf("routable = %+v, want only general", got)
 	}
 }
 
@@ -125,7 +137,7 @@ func TestCodingPresetSeed(t *testing.T) {
 	got := routableAgents([]clawv1alpha1.Agent{{
 		ObjectMeta: metav1.ObjectMeta{Name: coder.name, Namespace: "claw-agents"},
 		Spec:       clawv1alpha1.AgentSpec{Model: &clawv1alpha1.ModelSpec{SystemPrompt: coder.prompt}},
-	}})
+	}}, nil)
 	desc := got[0].Description
 	if !utf8.ValidString(desc) {
 		t.Errorf("router description is cut mid-character: %q", desc)

@@ -20,6 +20,7 @@ const dashHomeScan = 500
 // recentRun is one row of a runs table.
 type recentRun struct {
 	ID, Agent, Phase, Source, Input, CreatedAt, Conv string
+	Leak                                             bool // a secret was removed from its output
 }
 
 // runVisible reports whether the viewer may see a run: members don't see
@@ -32,8 +33,10 @@ func runVisible(r *http.Request, run store.Run) bool {
 // recentRuns returns up to n of the newest visible runs matching keep.
 func (s *Server) recentRuns(r *http.Request, n int, keep func(store.Run) bool) []recentRun {
 	var runs []store.Run
+	leaked := map[string]bool{}
 	_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
 		runs, _ = tx.ListRuns(dashHomeScan)
+		leaked = leakedRuns(tx)
 		return nil
 	})
 	var out []recentRun
@@ -48,7 +51,7 @@ func (s *Server) recentRuns(r *http.Request, n int, keep func(store.Run) bool) [
 		if conv == "" {
 			conv = run.ID
 		}
-		out = append(out, recentRun{ID: run.ID, Agent: run.AgentName, Phase: run.Phase, CreatedAt: run.CreatedAt,
+		out = append(out, recentRun{ID: run.ID, Agent: run.AgentName, Phase: run.Phase, CreatedAt: run.CreatedAt, Leak: leaked[run.ID],
 			Source: s.runSourceLabel(r.Context(), run.Source),
 			Input:  s.resolveMentions(r.Context(), jsonField(run.Input, "text")), Conv: conv})
 	}
@@ -64,7 +67,7 @@ const runsTableTmpl = `{{define "runs"}}{{if .}}<div class=table-wrap><table>
 <td class=nowrap><code>{{.Agent}}</code></td>
 <td class="nowrap muted">{{if .Source}}{{.Source}}{{else}}<span class=faint>—</span>{{end}}</td>
 <td><span class="snip snip-wide">{{if .Input}}{{.Input}}{{else}}<span class=faint>(no text)</span>{{end}}</span></td>
-<td class=nowrap>{{template "pill" .Phase}}</td>
+<td class=nowrap>{{template "pill" .Phase}}{{if .Leak}} {{template "leak"}}{{end}}</td>
 <td class=actions><a class="btn btn-ghost btn-xs" href="/ui/conversations#c-{{.Conv}}">View</a></td>
 </tr>{{end}}</tbody></table></div>
 {{else}}<div class=empty-state>{{icon "chat"}}<div class=empty-state-title>No runs yet</div>
@@ -81,6 +84,7 @@ type homeData struct {
 	SuccessRate                      string
 	Running, Queued, Blocked         int
 	Requests, Secrets                int
+	Leaks                            int // outputs with a secret removed, last 24h (admins)
 	AgentCount, WorkflowCount        int
 	Mine                             bool // the lists below are the viewer's own
 	Agents                           []homeAgent
@@ -116,6 +120,7 @@ func (s *Server) dashboardHome(w http.ResponseWriter, r *http.Request) {
 			if ss, e := tx.ListSecrets(); e == nil {
 				d.Secrets = len(ss)
 			}
+			d.Leaks = recentLeaks(tx)
 		}
 		return nil
 	})
@@ -207,6 +212,10 @@ const homeBody = `<p class=lede>{{if .D.Name}}Welcome back, {{.D.Name}}. {{end}}
 <div class=callout-title>{{plural .D.Requests "access request"}} waiting for a decision</div>
 <div class=muted>{{if .D.Blocked}}{{plural .D.Blocked "run"}} blocked until approved or denied.{{else}}Agents asked for secrets they don't have yet.{{end}}</div></div>
 <a class="btn btn-sm actions" href=/ui/requests>Review</a></div>{{end}}
+{{if .D.Leaks}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body>
+<div class=callout-title>{{plural .D.Leaks "secret"}} blocked in the last 24 hours</div>
+<div class=muted>An agent tried to send a secret in a reply, a document or a result. It was removed before delivery — check why the agent had it in its output.</div></div>
+<a class="btn btn-sm actions" href="/ui/audit?show=blocked">Review</a></div>{{end}}
 
 {{if .D.Onboarding}}<ol class=steps>
 <li class="step{{if .D.AgentCount}} is-done{{end}}"><span class=step-n>{{if .D.AgentCount}}{{icon "check"}}{{else}}1{{end}}</span>

@@ -228,6 +228,18 @@ func (s *Server) submitTaskResult(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "output is required (JSON null is allowed)")
 		return
 	}
+	output := string(req.Output)
+	s.maskOutgoing(r.Context(), runID, "queue result", &output, &req.Outcome)
+	if output != string(req.Output) {
+		// Masking inside a JSON string keeps the document valid. Masking a secret
+		// that was itself embedded as JSON (a key file as an object) doesn't, so
+		// that result goes out as a string rather than as broken JSON.
+		if !json.Valid([]byte(output)) {
+			quoted, _ := json.Marshal(output)
+			output = string(quoted)
+		}
+		req.Output = json.RawMessage(output)
+	}
 	res, err := s.Streams.Submit(r.Context(), runID, req.Output, req.Outcome)
 	var ae *streams.APIError
 	switch {

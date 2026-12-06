@@ -209,6 +209,12 @@ type AgentList struct {
 // spec field would be silently pruned on installs that only self-update.
 const AnnotationDisabled = "claw.run/disabled"
 
+// AnnotationCreatedBy records the console principal that created an Agent (the
+// account name, or the lowercased email for SSO). It decides who may change the
+// agent, and it is the only identity that may set — or trigger runs that use —
+// the agent's private secrets (DESIGN.md §29).
+const AnnotationCreatedBy = "claw.run/created-by"
+
 // IsDisabled reports whether the agent is disabled (see AnnotationDisabled).
 func (a *Agent) IsDisabled() bool {
 	return a.Annotations[AnnotationDisabled] == "true"

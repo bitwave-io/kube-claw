@@ -11,6 +11,7 @@ import (
 
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/traego/kube-claw/internal/secretscan"
 	"github.com/traego/kube-claw/internal/store"
 	"github.com/traego/kube-claw/internal/version"
 )
@@ -42,7 +43,8 @@ func (s *Server) secretsPage(w http.ResponseWriter, r *http.Request) {
 		return e
 	})
 	body := `{{define "actions"}}<div class=page-actions><a class="btn btn-secondary btn-sm" href=/ui/federation>{{icon "key"}}Cloud federation (OIDC)</a> <a class="btn btn-secondary btn-sm" href=/ui/code-hosts>{{icon "info"}}GitLab &amp; GitHub tokens</a></div>{{end}}
-<p class=lede>Values are write-only: you can rotate a secret (provide a new value via a one-time link) but never view it.</p>
+<p class=lede>Shared secrets are the install's catalog: every agent can see these names and ask for one, and each secret's approvers decide who gets it. Values are write-only — you can rotate a secret (provide a new value via a one-time link) but never view it.</p>
+<div class="callout callout-info">{{icon "lock"}}<div class=callout-body>A secret that belongs to one agent alone is a <b>private secret</b>. Its creator sets it on the agent's own page; it is never listed here, and nobody can request or grant it.</div></div>
 <div class=table-wrap><table>
 <thead><tr><th>Name</th><th>Namespace</th><th>Type</th><th>Description</th><th>Approvers</th><th>Created</th><th></th></tr></thead>
 <tbody>{{range .D}}<tr>
@@ -59,8 +61,8 @@ func (s *Server) secretsPage(w http.ResponseWriter, r *http.Request) {
 <input type=hidden name=namespace value="{{.Namespace}}"><input type=hidden name=name value="{{.Name}}">
 <button class="btn-danger btn-sm">Delete</button></form>
 </div></td>
-</tr>{{else}}<tr><td colspan=7 class=empty>No secrets yet. Agents request them in Slack, or run <code>claw secret create</code>.</td></tr>{{end}}</tbody></table></div>`
-	s.renderDash(w, r, "secrets", "Secrets", body, secs)
+</tr>{{else}}<tr><td colspan=7 class=empty>No shared secrets yet. Agents request them in Slack, or run <code>claw secret create</code>.</td></tr>{{end}}</tbody></table></div>`
+	s.renderDash(w, r, "secrets", "Shared secrets", body, secs)
 }
 
 // rotateSecret mints a one-time intake link to provide a NEW value (rotation).
@@ -189,24 +191,51 @@ func (s *Server) uiDenyRequest(w http.ResponseWriter, r *http.Request) {
 
 // auditPage shows the recent hash-chained audit log (value-free).
 func (s *Server) auditPage(w http.ResponseWriter, r *http.Request) {
-	var rows []store.AuditRecord
+	type row struct {
+		store.AuditRecord
+		Leak *leakView // set on a "secret blocked" event
+	}
+	data := struct {
+		Rows    []row
+		Blocked bool // showing only blocked secrets
+		Leaks   int  // blocked in the last 24h
+	}{Blocked: r.URL.Query().Get("show") == "blocked"}
 	_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
-		got, e := tx.ListAudit(200)
-		rows = got
+		var recs []store.AuditRecord
+		var e error
+		if data.Blocked {
+			recs, e = tx.ListAuditByType(secretscan.AuditType, 200)
+		} else {
+			recs, e = tx.ListAudit(200)
+		}
+		for _, rec := range recs {
+			rw := row{AuditRecord: rec}
+			if rec.Type == secretscan.AuditType {
+				lv := parseLeak(rec.Detail)
+				rw.Leak = &lv
+			}
+			data.Rows = append(data.Rows, rw)
+		}
+		data.Leaks = recentLeaks(tx)
 		return e
 	})
 	body := `<p class=lede>The most recent 200 audit events: append-only and hash-chained (tamper-evident). Secret values never appear here.</p>
+<div class=tabs><a class="tab{{if not .D.Blocked}} is-active{{end}}" href=/ui/audit>Everything</a><a class="tab{{if .D.Blocked}} is-active{{end}}" href="/ui/audit?show=blocked">Blocked secrets{{if .D.Leaks}} <span class="badge badge-warn">{{.D.Leaks}} today</span>{{end}}</a></div>
+{{if .D.Blocked}}<p class="muted small">Each row is something an agent tried to send that contained a secret. The secret was replaced with <code>[secret removed]</code> before the text was stored or delivered; the rest went through.</p>{{end}}
 <div class="table-wrap tall"><table>
 <thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Detail</th></tr></thead>
-<tbody>{{range .D}}<tr>
-<td class=nowrap>{{template "ts" .TS}}</td><td class=nowrap><code>{{.Type}}</code></td><td class=nowrap>{{.Actor}}</td>
-<td class="muted mono"><span class="snip snip-wide" title="{{.Detail}}">{{.Detail}}</span></td>
-</tr>{{else}}<tr><td colspan=4 class=empty>No audit events yet.</td></tr>{{end}}</tbody></table></div>`
-	s.renderDash(w, r, "audit", "Audit log", body, rows)
+<tbody>{{range .D.Rows}}<tr class="{{if .Leak}}row-flag{{end}}">
+<td class=nowrap>{{template "ts" .TS}}</td><td class=nowrap>{{if .Leak}}{{template "leak"}}{{else}}<code>{{.Type}}</code>{{end}}</td><td class=nowrap>{{if .Leak}}<code>{{.Leak.Agent}}</code>{{else}}{{.Actor}}{{end}}</td>
+<td class="muted{{if not .Leak}} mono{{end}}">{{if .Leak}}Removed {{.Leak.What}} from a {{.Leak.Sink}}{{if .RunID}} · <a href="/ui/conversations#c-{{.RunID}}">run <code>{{.RunID}}</code></a>{{end}}{{else}}<span class="snip snip-wide" title="{{.Detail}}">{{.Detail}}</span>{{end}}</td>
+</tr>{{else}}<tr><td colspan=4 class=empty>{{if .D.Blocked}}No secrets have been blocked.{{else}}No audit events yet.{{end}}</td></tr>{{end}}</tbody></table></div>`
+	s.renderDash(w, r, "audit", "Audit log", body, data)
 }
 
 func (s *Server) conversationsPage(w http.ResponseWriter, r *http.Request) {
-	type turn struct{ When, Input, Output, Phase string }
+	type turn struct {
+		When, Input, Output, Phase string
+		Leak                       bool // a secret was removed from this turn's output
+	}
 	type conv struct {
 		Key, Channel, Agent, When string
 		Turns                     []turn
@@ -218,6 +247,7 @@ func (s *Server) conversationsPage(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			return e
 		}
+		leaked := leakedRuns(tx)
 		for _, run := range runs {
 			if !runVisible(r, run) { // members don't see Slack DMs
 				continue
@@ -241,7 +271,7 @@ func (s *Server) conversationsPage(w http.ResponseWriter, r *http.Request) {
 			}
 			t := turn{When: run.CreatedAt,
 				Input:  s.resolveMentions(r.Context(), jsonField(run.Input, "text")),
-				Output: s.resolveMentions(r.Context(), out), Phase: run.Phase}
+				Output: s.resolveMentions(r.Context(), out), Phase: run.Phase, Leak: leaked[run.ID]}
 			c.Turns = append([]turn{t}, c.Turns...) // prepend → chronological within the thread
 		}
 		return nil
@@ -250,13 +280,13 @@ func (s *Server) conversationsPage(w http.ResponseWriter, r *http.Request) {
 	for _, k := range order {
 		convs = append(convs, byKey[k])
 	}
-	body := `<p class=lede>Everything your agents did, one conversation per block — a Slack thread, a workflow run or a webhook session — turns in order.{{if not .IsAdmin}} Direct messages with the bot are private and not shown here.{{end}} Secret values never appear here.</p>
+	body := `<p class=lede>Everything your agents did, one conversation per block — a Slack thread, a workflow run or a webhook session — turns in order.{{if not .IsAdmin}} Direct messages with the bot are private and not shown here.{{end}} Everything an agent sends is checked for secrets: one found in its output is replaced with <code>[secret removed]</code> and the turn is marked.</p>
 {{range .D}}<section class=conv id="c-{{.Key}}">
 <div class=conv-head><div class=conv-title>{{icon "chat"}}<span>{{if .Channel}}{{.Channel}}{{else}}Direct{{end}}</span><span class=sep>·</span><code>{{.Agent}}</code></div>
 <div class=conv-meta>{{plural (len .Turns) "turn"}} · {{template "ts" .When}}</div></div>
 {{range .Turns}}
 <div class="turn u"><div class=turn-role>User</div><div class=turn-body>{{.Input}}</div></div>
-<div class="turn a"><div class=turn-role>kube-claw</div><div class=turn-body>{{if .Output}}{{.Output}}{{else}}{{template "pill" .Phase}}{{end}}</div></div>
+<div class="turn a"><div class=turn-role>kube-claw{{if .Leak}} {{template "leak"}}{{end}}</div><div class=turn-body>{{if .Output}}{{.Output}}{{else}}{{template "pill" .Phase}}{{end}}</div></div>
 {{end}}
 </section>{{else}}<div class=empty-state>{{icon "chat"}}<div class=empty-state-title>No conversations yet</div>
 <div>Runs show up here as soon as an agent is triggered.</div></div>{{end}}`

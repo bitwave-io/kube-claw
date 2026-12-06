@@ -800,6 +800,16 @@ fieldset.bare[disabled] { opacity: .85; }
 .grid-2 + .section-head { margin-top: 28px; }
 
 .danger-zone { border-color: var(--bad-line); }
+.private-secret-form { margin-top: 16px; }
+
+/* Blocked-secret flags (audit log filter, flagged rows, the "secret removed" badge). */
+.tabs { display: flex; gap: 4px; margin: 0 0 14px; border-bottom: 1px solid var(--border); }
+.tab { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; margin-bottom: -1px; border-bottom: 2px solid transparent; color: var(--text-2); font-weight: 500; text-decoration: none; }
+.tab:hover { color: var(--text); }
+.tab.is-active { color: var(--text); border-bottom-color: var(--accent); }
+tr.row-flag > td { background: var(--warn-soft); }
+.badge > .icon { width: 12px; height: 12px; margin-right: 4px; }
+.private-secret-form .callout { margin-bottom: 0; }
 .danger-zone p { margin-top: 0; }
 
 @media (max-width: 900px) {

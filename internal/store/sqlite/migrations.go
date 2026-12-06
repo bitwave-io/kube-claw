@@ -372,6 +372,24 @@ var migrations = []string{
 		updated_at       TEXT NOT NULL
 	);`,
 	`CREATE INDEX IF NOT EXISTS stream_tasks_by_binding ON stream_tasks(binding_id, status);`,
+	// Agent-private secrets (DESIGN.md §29): one agent's own credentials, kept
+	// OUT of the shared `secrets` catalog so no catalog query can surface them.
+	// seal + image are what the owner last confirmed; delivery requires a match.
+	`CREATE TABLE IF NOT EXISTS agent_secrets (
+		id          TEXT PRIMARY KEY,
+		agent_ns    TEXT NOT NULL,
+		agent_name  TEXT NOT NULL,
+		agent_uid   TEXT NOT NULL,
+		name        TEXT NOT NULL,
+		description TEXT,
+		owner       TEXT NOT NULL,
+		ciphertext  BLOB NOT NULL,
+		seal        TEXT NOT NULL,
+		image       TEXT NOT NULL,
+		created_at  TEXT NOT NULL,
+		updated_at  TEXT NOT NULL,
+		UNIQUE(agent_ns, agent_name, name)
+	);`,
 
 	`CREATE INDEX IF NOT EXISTS grants_by_agent  ON grants(agent_ns, agent_name);`,
 	`CREATE INDEX IF NOT EXISTS grants_by_secret ON grants(secret_id);`,

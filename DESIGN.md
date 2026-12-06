@@ -277,6 +277,10 @@ Never store plaintext secrets. Never store secret values in CRD specs/status.
 
 ## 8. Secret authority
 
+This section describes **shared secrets**: the install-wide catalog every agent can see and ask
+for, gated by approvers. A credential that must belong to one agent only is a **private secret**
+(§29) — a separate store with no grant path at all.
+
 ```text
 ClawSecret (store row + Tink-encrypted version) — NOT a CRD
   ├── granters: [slack-user | slack-group]   ← PAM: configurable per secret
@@ -358,6 +362,53 @@ these controls are load-bearing (and tested, §18.x):
 - The submitter is **unauthenticated**: the one-time token guards *who can write*, not *what value or who submits* — an attacker with the link could submit their own credential. Mitigation (deferred): bind the link to a verified granter.
 
 `claw secret put --from-file` remains as a break-glass / CI path. Broader inspect/admin UI is deferred (§16).
+
+### 8.4 Output masking (secrets are checked on the way out)
+
+Everything an agent sends out of its pod through the controller is checked for secrets
+before it is stored or delivered: replies, progress updates, published documents, queue
+results, and the free text on requests it files (an access request's reason, a proposed
+schedule's prompt, a registered secret's description). `internal/secretscan` does the
+check; `maskOutgoing` in `internal/apihttp` is the single choke point every such handler
+calls first.
+
+**What it looks for**
+
+1. **Values this install holds** — every shared secret, every agent's private secret
+   (§29), every model and provider API key — verbatim, JSON-escaped, base64 and hex. For a
+   key file or other multi-line value it also matches the secret-bearing parts on their
+   own (a service-account file's `private_key`, each long line of a PEM), since an agent
+   rarely echoes the whole file. An agent's output is checked against **all** of them, not
+   only the ones it was given: a value turning up where it was never granted is the case
+   most worth catching.
+2. **Credential shapes** nobody registered here: private-key blocks and a short list of
+   token formats with distinctive prefixes (GitHub, GitLab, Slack, Anthropic, OpenAI,
+   Google API keys, Stripe live keys). The list is deliberately narrow. Formats that show
+   up in ordinary operational output — an AWS access key ID in an IAM listing, a commit
+   hash — are left alone, because an agent whose job is infrastructure has to be able to
+   talk about them.
+
+**What happens on a match.** The secret is replaced with `[secret removed]` and the rest
+of the text goes through — a reply that is 99% a useful answer is still delivered. The
+event is flagged:
+
+- an audit row, `secret.leak_blocked`, tied to the run (and to the shared secret, when it
+  was one), saying where the text was headed and which secret it was. Never the value;
+  a private secret is named by its agent only;
+- a "secret removed" marker on the run in Activity and in runs tables, a callout on the
+  admin Home page, and a **Blocked secrets** filter on the audit log;
+- one message per run to the management channel, when one is set.
+
+Values shorter than 8 characters are not matched (they would mask ordinary words), so a
+short PIN is not protected by this.
+
+**What it is not.** A tripwire and a cleanup, not a boundary. It stops the common
+failure — an agent pasting a credential into its answer, a tool's error message carrying
+a connection string — and it tells an admin that it happened. It does not stop an agent
+that splits, re-encodes or encrypts a value, and an agent with a shell and a network does
+not need its reply to move data. Containing that takes egress control and credentials
+the agent never holds, neither of which is in scope here. Text coming *in* (a person
+pasting a key into a Slack message) is not scanned either.
 
 ---
 
@@ -1230,7 +1281,7 @@ The console used to be one flat admin tool. It is now split in two:
 
 - **Workspace** — Home, **Agents**, **Workflows**, **Activity**. Where people
   *build and use* agents.
-- **Admin** — Approvals, Secrets, Models, Images, **People**, Audit log, Settings.
+- **Admin** — Approvals, **Shared secrets**, Models, Images, **People**, Audit log, Settings.
   Where the install is *run*: the building blocks (images, models, secrets) and the
   policy (who may sign in, who approves what).
 
@@ -1271,14 +1322,16 @@ Agents. The principal is the account username, or the lowercased email for SSO.
 `canManage = admin || created_by == principal`. Rows created before roles (empty
 `created_by`) are admin-managed. Non-owners see an agent read-only and can still
 *use* it in their own workflows: agents are shared tools, workflows are personal
-wiring.
+wiring. The one exception is an agent that holds a private secret (§29): only its
+creator may wire or run it, and being an admin doesn't count as being its creator.
 
 ### 26.3 Agents (the builder)
 
 A member describes the job ("What should it do?"), picks a **toolbox** (a
 registered base image — members can't name arbitrary images), and ticks which
-**secrets it may ask for** (existing secrets only; each grant still goes through
-the secret's approvers). The builder writes the Agent CRD (`spec.model.systemPrompt`,
+**shared secrets it may ask for** (existing secrets only; each grant still goes through
+the secret's approvers). A secret meant for that agent alone is added afterwards, on
+the agent's page, as a private secret (§29). The builder writes the Agent CRD (`spec.model.systemPrompt`,
 used by the Slack router to pick an agent) and the editable prompt in the store (used
 by the run engine), so the two never drift. Delete is refused while workflows still
 reference the agent.
@@ -1452,6 +1505,91 @@ now trust anchors for every relying party.
 
 **Not built.** GitLab (no inbound federation in GitLab yet); KMS-backed signing
 keys; per-credential TTLs; a CLI for rotation (console only).
+## 29. Private secrets (one agent's own credentials)
+
+Shared secrets (§8) are a catalog: every agent is told all the names, any agent can
+request any of them, and approvers — or an admin, break-glass — decide. That is the
+wrong shape for a credential that must belong to **one agent and nobody else**. A
+"hidden" flag on the catalog would depend on every present and future query
+remembering to filter, so private secrets are not in the catalog at all.
+
+### 29.1 Shape
+
+- **Storage:** `agent_secrets`, keyed by `(agent_ns, agent_name, name)`
+  (`store.AgentSecret`). `ListSecrets`/`GetSecret` never read it, so the agent's
+  "available secrets" list, `request_secret`, the builder's checklist, the Shared
+  secrets page and `/v1/secrets` cannot surface it. The name space is separate: asking
+  for a private name through the shared path behaves exactly as if nothing existed.
+- **No grant path:** no granters, requests or grants. There is nothing to approve, so
+  break-glass approval does not apply.
+- **Encryption:** the same Tink cipher, with the row's identity (id, agent namespace
+  and name, agent UID, owner, secret name) as associated data. A row re-pointed at
+  another agent or owner, or inherited by a re-created agent of the same name, does
+  not decrypt.
+- **Owner-only:** only the agent's creator (`claw.run/created-by`) sets or removes
+  one — not "creator or admin". An agent with no recorded creator cannot hold one.
+  The value is pasted on the agent's own page over the authenticated console, is
+  write-only, and non-owners see a count, never a name.
+- **Delivery:** `/materialize` adds them at pod start as files under
+  `/var/run/claw/secrets/private/<name>` (a subdirectory, so a private name never
+  collides with a shared secret's file). Who gets them is decided from the run behind
+  the verified session token, never from anything the pod sends.
+
+### 29.2 The agent is the access path
+
+Hiding the row is not enough: whoever can instruct the agent, or change what it is,
+can reach the value through it. Two rules close that, both in `internal/agentsecrets`
+(`Judge`) and applied at three points — the run engine, the warm-session claim, and
+`/materialize`.
+
+**Only the creator's triggers run it.** A run is served only when its trigger was
+created by the agent's creator: a schedule, webhook connector or Streams binding whose
+`created_by` is the creator, or an API run they started themselves. Anything else is
+refused and the run fails: another person's workflow, a deleted workflow, an unknown
+trigger kind — and **always Slack**, since anyone in a channel can simply ask. The
+console says so up front (the workflow picker hides the agent from non-creators, a
+Slack workflow is refused, the Slack classifier is never offered it, and an agent that
+other people already reach — or the default agent — can't be given a private secret),
+but the run-time check is the rule; the console is the explanation.
+
+**Sealed to what the creator confirmed.** Each row records a seal — a hash of the
+Agent spec plus the effective instructions — and the container image, as they were
+when the creator last saved the agent or set the secret. Delivery requires both to
+match the live agent. Any other change **locks** the secret: runs wait (`Blocked`,
+like a missing grant) until the creator reviews the agent and saves it. Because the
+check is at delivery, it covers every way to change an agent without those paths
+having to cooperate: an admin's edit in the console, `PUT /v1/prompts` (which changes
+the running prompt without changing the spec hash shared grants bind to), `kubectl
+edit`, and re-pointing a toolbox name at another image.
+
+The image is tracked beside the seal rather than inside it so a release can move it:
+at boot the controller carries seals from the previous runner image and seeded
+toolbox images to the new ones. That path is driven by the controller's own flags,
+never by a console action, so re-pointing a toolbox from the Images page still locks.
+
+### 29.3 What it does not cover
+
+- **Cluster operators.** Anyone who can `kubectl exec` into the agent's pod reads the
+  file; anyone with the controller's PVC has the keyset and the database. Moving the
+  master key to KMS closes the second, not the first.
+- **The agent leaking it.** The model holds the raw value. Replies, progress updates,
+  published documents and Streams results are scrubbed of it like any other secret
+  (§8.4), which catches an accidental echo and nothing cleverer; and the agent has
+  a shell and network access. A prompt injection in content the creator's own
+  workflows feed it can still get the value out. Surviving that needs a brokered
+  credential the agent never sees, which §8 does not require today.
+- **Availability.** An admin can still delete the agent or change it (locking the
+  secret). Private secrets are confidential from admins, not immune to them.
+
+### 29.4 Not yet
+
+- Slack use. The plan: the creator alone adds the agent to a channel, from the agent's
+  page, and each message is checked against a verified Slack-user ↔ console-account link
+  (an explicit link flow: DM the bot, confirm a one-time link while signed in) so only
+  the creator's messages run it. Binding alone is not enough — it settles who chose the
+  channel, not who is talking in it.
+- CLI/API management (`claw agents secret …`); today it is the console only.
+- Env-var delivery; private secrets are files.
 
 ---
 

@@ -42,6 +42,7 @@ func (s *Server) requestSchedule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid cron expression: "+err.Error())
 		return
 	}
+	s.maskOutgoing(r.Context(), runID, "schedule request", &req.Prompt)
 	var run store.Run
 	if err := s.Store.Tx(r.Context(), func(tx store.Tx) error {
 		got, e := tx.GetRun(runID)

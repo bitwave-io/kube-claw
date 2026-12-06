@@ -48,7 +48,7 @@ var dashNav = []navGroup{
 	}},
 	{"Admin", true, []navItem{
 		{"requests", "Approvals", "/ui/requests", "inbox"},
-		{"secrets", "Secrets", "/ui/secrets", "key"},
+		{"secrets", "Shared secrets", "/ui/secrets", "key"},
 		{"models", "Models", "/ui/models", "chip"},
 		{"images", "Images", "/ui/base-images", "layers"},
 		{"users", "People", "/ui/users", "users"},
@@ -103,6 +103,7 @@ var dashIcons = map[string]string{
 	"plus":     `<path d="M12 5v14M5 12h14"/>`,
 	"activity": `<path d="M3 12h4l3-7.5 4 15 3-7.5h4"/>`,
 	"x":        `<path d="M6 6l12 12M18 6 6 18"/>`,
+	"lock":     `<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>`,
 }
 
 func iconHTML(name string) template.HTML {
@@ -207,9 +208,11 @@ var dashFuncs = template.FuncMap{
 //
 //	{{template "ts" .SomeTimestamp}}   relative time with the absolute one on hover
 //	{{template "pill" .Phase}}         status pill (colored by state name)
+//	{{template "leak"}}                "secret removed" marker for a masked output
 const dashLayoutHTML = `{{define "actions"}}{{end}}
 {{- define "ts"}}{{if .}}<time datetime="{{.}}" title="{{abs .}}">{{ago .}}</time>{{else}}<span class="faint">—</span>{{end}}{{end}}
 {{- define "pill"}}{{if .}}<span class="pill" data-state="{{.}}">{{.}}</span>{{else}}<span class="faint">—</span>{{end}}{{end}}
+{{- define "leak"}}<span class="badge badge-warn" title="A secret was found in what the agent sent and removed before it was delivered">{{icon "alert"}}secret removed</span>{{end}}
 {{- define "layout"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

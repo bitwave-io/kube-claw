@@ -321,6 +321,34 @@ func (s *Server) materialize(w http.ResponseWriter, r *http.Request) {
 			return tx.AppendAudit(store.AuditEvent{Type: "secret.materialized", RunID: runID, Detail: map[string]any{"secret": sref.Name}})
 		})
 	}
+	// The agent's own private secrets (DESIGN.md §29). These need no grant and
+	// no token scope: holding them is a property of the agent, decided here from
+	// the run the session token was issued for — never from anything the pod
+	// says. They are withheld (not an error) when the run's trigger isn't the
+	// owner's or the agent no longer matches what the owner confirmed; the run
+	// engine already refuses to start such a run, so this is the second lock.
+	if s.AgentSecrets != nil {
+		rows, v, err := s.AgentSecrets.Judge(r.Context(), &agent, run)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "check private secrets")
+			return
+		}
+		if v.Private && v.OK() {
+			opened, err := s.AgentSecrets.Open(rows)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "materialize private secrets")
+				return
+			}
+			for _, o := range opened {
+				out = append(out, materializeSecret{Name: o.Name, Description: o.Description, Path: o.Path,
+					Mode: "0400", Content: base64.StdEncoding.EncodeToString(o.Value)})
+			}
+			_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
+				return tx.AppendAudit(store.AuditEvent{Type: "agentsecret.materialized", RunID: runID,
+					Detail: map[string]any{"agent": agent.Namespace + "/" + agent.Name, "count": len(opened)}})
+			})
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"secrets": out})
 }
 

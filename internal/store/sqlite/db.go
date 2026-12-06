@@ -103,12 +103,24 @@ func (t *tx) AppendAudit(ev store.AuditEvent) error {
 
 // ListAudit returns the most recent audit rows, newest first.
 func (t *tx) ListAudit(limit int) ([]store.AuditRecord, error) {
+	return t.listAudit("", limit)
+}
+
+// ListAuditByType returns the most recent audit rows of one type, newest first.
+func (t *tx) ListAuditByType(typ string, limit int) ([]store.AuditRecord, error) {
+	return t.listAudit(typ, limit)
+}
+
+func (t *tx) listAudit(typ string, limit int) ([]store.AuditRecord, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := t.tx.Query(
-		`SELECT ts, type, run_id, grant_id, secret_id, actor, detail
-		 FROM audit ORDER BY id DESC LIMIT ?`, limit)
+	q, args := `SELECT ts, type, run_id, grant_id, secret_id, actor, detail FROM audit`, []any{}
+	if typ != "" {
+		q += ` WHERE type=?`
+		args = append(args, typ)
+	}
+	rows, err := t.tx.Query(q+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

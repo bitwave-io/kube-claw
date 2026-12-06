@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
 	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/store"
 )
@@ -21,7 +22,7 @@ import (
 // requires owning it (canManage): members change only what they created.
 
 // annCreatedBy records which console user created an Agent.
-const annCreatedBy = "claw.run/created-by"
+const annCreatedBy = clawv1alpha1.AnnotationCreatedBy
 
 // memberRoutes are the (method, path) pairs members may call. Paths are exact
 // (query strings are ignored); memberPrefixes cover asset trees.
@@ -38,6 +39,8 @@ var memberRoutes = map[string]bool{
 	"POST /ui/agents/delete":            true,
 	"POST /ui/agents/enabled":           true,
 	"GET /ui/code-hosts":                true,
+	"POST /ui/agents/secret":            true,
+	"POST /ui/agents/secret/delete":     true,
 	"GET /ui/workflows":                 true,
 	"GET /ui/workflows/new":             true,
 	"POST /ui/workflows/create":         true,
@@ -139,7 +142,7 @@ func (s *Server) forbidden(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		s.renderDash(w, r, "", "Admins only", `<div class=empty-state>
 <div class=empty-state-title>This page is for admins</div>
-<p>Your account can build and run agents and workflows. Ask an admin if you need access to secrets, models, images, people or settings.</p>
+<p>Your account can build and run agents and workflows. Ask an admin if you need access to shared secrets, models, images, people or settings.</p>
 <p><a class="btn btn-sm" href="/ui/dashboard">Go home</a></p></div>`, nil)
 		return
 	}

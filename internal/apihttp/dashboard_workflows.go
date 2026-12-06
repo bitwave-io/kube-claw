@@ -169,9 +169,18 @@ func (s *Server) agentNames(r *http.Request) []string {
 	if s.Reader == nil || s.Reader.List(r.Context(), &list, client.InNamespace("claw-agents")) != nil {
 		return nil
 	}
+	// An agent that holds a private secret is only offered to its creator —
+	// nobody else's workflow may run it (DESIGN.md §29).
+	private := map[string]int{}
+	if s.AgentSecrets != nil {
+		private = s.AgentSecrets.Holders(r.Context(), "claw-agents")
+	}
 	out := make([]string, 0, len(list.Items))
 	for i := range list.Items {
 		if list.Items[i].IsDisabled() {
+			continue
+		}
+		if private[list.Items[i].Name] > 0 && !isAgentOwner(r, &list.Items[i]) {
 			continue
 		}
 		out = append(out, list.Items[i].Name)
@@ -416,6 +425,10 @@ func (s *Server) uiCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	if agent == "" || !s.agentExists(r, "claw-agents", agent) {
 		fail(fmt.Errorf("pick an existing agent"))
+		return
+	}
+	if err := s.privateWorkflowCheck(r, agent, kind.Key); err != nil {
+		fail(err)
 		return
 	}
 	owner, actor := principal(r), streamsActor(r)
