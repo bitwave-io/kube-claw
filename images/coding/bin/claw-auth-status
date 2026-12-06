@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# claw-auth-status — which code-host credentials are installed in this pod.
+# Prints names and hosts only, never a token; safe for the agent to run.
+# Invoked through a /usr/local/bin symlink: resolve it to find our siblings.
+self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || self="${BASH_SOURCE[0]}"
+here="$(dirname "$self")"
+for service in gitlab github bitbucket atlassian; do
+  if "$here/claw-cred" "$service" token >/dev/null 2>&1; then
+    case "$service" in
+      atlassian) where="$("$here/claw-cred" atlassian site 2>/dev/null || echo '?') as $("$here/claw-cred" atlassian email 2>/dev/null || echo '?')" ;;
+      *) where="$("$here/claw-cred" "$service" host 2>/dev/null || echo '?')" ;;
+    esac
+    printf '%-10s installed (%s)\n' "$service" "$where"
+  else
+    printf '%-10s not installed — request the secret "%s-token" when a task needs it\n' "$service" "$service"
+  fi
+done

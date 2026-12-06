@@ -55,6 +55,8 @@ jobs:
             dockerfile: images/aws/Dockerfile
           - name: azure
             dockerfile: images/azure/Dockerfile
+          - name: coding
+            dockerfile: images/coding/Dockerfile
     steps:
       - uses: actions/checkout@v4
 

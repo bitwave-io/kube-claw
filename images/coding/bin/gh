@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# gh wrapper: attach the materialized GitHub token for this one invocation.
+# See claw-wrap-lib.sh for why this is a wrapper rather than an env var.
+set -uo pipefail
+# Invoked through a /usr/local/bin symlink: resolve it to find our siblings.
+self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || self="${BASH_SOURCE[0]}"
+. "$(dirname "$self")/claw-wrap-lib.sh"
+
+real="${CLAW_REAL_GH:-/usr/bin/gh}"
+refuse_token_print gh "$@"
+
+if token="$(claw_cred github token)"; then
+  host="$(claw_cred github host)"
+  if [ "$host" = github.com ]; then
+    # gh itself only ever sends GH_TOKEN to github.com (and *.ghe.com tenants),
+    # however another host is named — checked against the real CLI.
+    export GH_TOKEN="$token"
+  else
+    # GH_ENTERPRISE_TOKEN goes to whichever non-github.com host gh resolves —
+    # from the repository, --hostname, -R/--repo, $GH_REPO or a URL — so check
+    # that every host this command names is ours first.
+    other="$({ remote_hosts; arg_hosts "$@"; gh_repo_hosts "$@"; } | grep -v -x -F github.com | foreign_host "$host")"
+    if [ -n "$other" ]; then
+      echo "claw: not attaching the GitHub Enterprise token — it is for $host, but this command targets $other." >&2
+    else
+      export GH_ENTERPRISE_TOKEN="$token" GH_HOST="$host"
+    fi
+  fi
+fi
+export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
+exec "$real" "$@"

@@ -109,7 +109,7 @@ func TestDashboardPagesRender(t *testing.T) {
 	s := dashboardServer(t)
 	h := s.adminHandler()
 	pages := []string{
-		"/ui", "/ui/dashboard", "/ui/secrets", "/ui/requests", "/ui/audit", "/ui/conversations",
+		"/ui", "/ui/dashboard", "/ui/secrets", "/ui/code-hosts", "/ui/requests", "/ui/audit", "/ui/conversations",
 		"/ui/agents", "/ui/agents/new", "/ui/agents/edit?name=gcp-cost", "/ui/agents/edit?name=gcp-cost&notice=saved",
 		"/ui/workflows", "/ui/workflows?error=x", "/ui/workflows/new", "/ui/workflows/new?agent=gcp-cost",
 		"/ui/workflows/new?kind=schedule", "/ui/workflows/new?kind=slack", "/ui/workflows/new?kind=queue",
@@ -225,5 +225,61 @@ func TestRelTime(t *testing.T) {
 	}
 	if got := humanAgo("not a time"); got != "not a time" {
 		t.Errorf("unparseable timestamp should pass through, got %q", got)
+	}
+}
+
+// The code-host guide shows which conventional secrets exist (names only), is
+// linked from the places someone sets a coding agent up, and is readable by
+// members — who reach it from the agent form — without admin-only links.
+func TestCodeHostsGuide(t *testing.T) {
+	s := dashboardServer(t)
+	ctx := context.Background()
+	h := s.adminHandler()
+	get := func(h http.Handler, p string) string {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, p, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", p, rr.Code)
+		}
+		return rr.Body.String()
+	}
+
+	body := get(h, "/ui/code-hosts")
+	for _, want := range []string{"gitlab-token", "github-token", "Developer", "write_repository", "fine-grained", "Protected", `href=/ui/secrets`, `href=/ui/requests`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("guide is missing %q", want)
+		}
+	}
+	if strings.Contains(body, "badge-ok") {
+		t.Error("no code-host secret exists yet, but one is shown as registered")
+	}
+	if _, err := s.Secrets.CreateSecret(ctx, "claw-agents", "gitlab-token", "generic", "", []string{"U_ALEX"}); err != nil {
+		t.Fatal(err)
+	}
+	if body = get(h, "/ui/code-hosts"); strings.Count(body, "badge-ok") != 1 {
+		t.Errorf("want exactly gitlab-token shown as registered:\n%s", body)
+	}
+
+	// Linked from Secrets, and from the agent form once the coding toolbox exists.
+	if !strings.Contains(get(h, "/ui/secrets"), `href=/ui/code-hosts`) {
+		t.Error("Secrets page does not link to the guide")
+	}
+	if strings.Contains(get(h, "/ui/agents/new"), "/ui/code-hosts") {
+		t.Error("agent form offers the guide without a coding toolbox")
+	}
+	if err := s.Store.Tx(ctx, func(tx store.Tx) error {
+		return tx.CreateBaseImage(store.BaseImage{Name: "coding", Image: "example/coding@sha256:def", Description: "Claude Code"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if form := get(h, "/ui/agents/new"); !strings.Contains(form, `data-show-when="toolbox=coding"`) || !strings.Contains(form, `href=/ui/code-hosts`) {
+		t.Error("agent form does not offer the guide for the coding toolbox")
+	}
+
+	// Members can read it, but are not sent to pages they cannot open.
+	member := get(as(h, "dev", store.RoleMember), "/ui/code-hosts")
+	if !strings.Contains(member, "gitlab-token") || strings.Contains(member, `href=/ui/secrets`) || strings.Contains(member, `href=/ui/requests`) {
+		t.Error("member view of the guide is wrong (missing content, or links to admin pages)")
 	}
 }

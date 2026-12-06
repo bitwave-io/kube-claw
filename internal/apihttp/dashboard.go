@@ -41,7 +41,8 @@ func (s *Server) secretsPage(w http.ResponseWriter, r *http.Request) {
 		secs = got
 		return e
 	})
-	body := `<p class=lede>Values are write-only: you can rotate a secret (provide a new value via a one-time link) but never view it.</p>
+	body := `{{define "actions"}}<div class=page-actions><a class="btn btn-secondary btn-sm" href=/ui/code-hosts>{{icon "info"}}GitLab &amp; GitHub tokens</a></div>{{end}}
+<p class=lede>Values are write-only: you can rotate a secret (provide a new value via a one-time link) but never view it.</p>
 <div class=table-wrap><table>
 <thead><tr><th>Name</th><th>Namespace</th><th>Type</th><th>Description</th><th>Approvers</th><th>Created</th><th></th></tr></thead>
 <tbody>{{range .D}}<tr>

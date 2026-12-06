@@ -34,6 +34,15 @@ func main() {
 	// to the stub — otherwise a provider-only install would silently never run its
 	// configured model.
 	sess := newAgentSession(os.Getenv("CLAW_SYSTEM_PROMPT"))
+	// An image built around an external coding harness (images/coding sets
+	// CLAW_HARNESS=claude-code) runs its turns with that instead of the built-in
+	// loop. If the harness can't start, say so in the thread and fail the pod —
+	// quietly falling back would drop the harness's guard hooks.
+	if err := sess.enableHarness(); err != nil {
+		fmt.Fprintf(os.Stderr, "claw-runner: %v\n", err)
+		_ = postOutput(controllerURL, runID, "⚠️ This agent's image is misconfigured and I can't start: "+firstLine([]byte(err.Error())))
+		os.Exit(1)
+	}
 	if !modelRunnable(sess) {
 		response := respond(input)
 		fmt.Printf("claw-runner: run=%s input=%q -> %q (no model configured)\n", runID, input, response)

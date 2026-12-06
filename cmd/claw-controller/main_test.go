@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -76,5 +77,67 @@ func TestParseImageOverrides(t *testing.T) {
 	}
 	if len(parseImageOverrides("")) != 0 {
 		t.Error("empty string should yield no overrides")
+	}
+}
+
+// Every seeded agent must point at a base image that is seeded too — otherwise
+// the agent exists but none of its runs can resolve an image.
+func TestSeededAgentsReferenceSeededBaseImages(t *testing.T) {
+	images := map[string]bool{}
+	for _, def := range cloudBaseImageDefs {
+		if images[def.name] {
+			t.Errorf("base image %q is defined twice", def.name)
+		}
+		images[def.name] = true
+	}
+	names := map[string]bool{}
+	for _, def := range cloudAgentDefs {
+		if names[def.name] {
+			t.Errorf("agent %q is defined twice", def.name)
+		}
+		names[def.name] = true
+		if !images[def.baseImageRef] {
+			t.Errorf("agent %q references base image %q, which is not seeded", def.name, def.baseImageRef)
+		}
+		if def.prompt == "" || def.display == "" {
+			t.Errorf("agent %q needs a display name and a prompt", def.name)
+		}
+	}
+}
+
+// The coding preset: a "coding" base image published as kube-claw-coding, and a
+// "coder" agent on it whose router description says what it is for.
+func TestCodingPresetSeed(t *testing.T) {
+	if got := deriveCloudImage("docker.io/bitwavecode/kube-claw-runner:0.8.0", "coding", "0.8.0"); got != "docker.io/bitwavecode/kube-claw-coding:0.8.0" {
+		t.Errorf("coding image ref = %q", got)
+	}
+	var coder *cloudAgentDef
+	for i := range cloudAgentDefs {
+		if cloudAgentDefs[i].baseImageRef == "coding" {
+			coder = &cloudAgentDefs[i]
+		}
+	}
+	if coder == nil || coder.name != "coder" {
+		t.Fatalf("no coder agent on the coding base image: %+v", cloudAgentDefs)
+	}
+	// The router offers each agent by the first 300 bytes of its prompt: that cut
+	// must say "reviews and changes code", and must not split a UTF-8 character.
+	got := routableAgents([]clawv1alpha1.Agent{{
+		ObjectMeta: metav1.ObjectMeta{Name: coder.name, Namespace: "claw-agents"},
+		Spec:       clawv1alpha1.AgentSpec{Model: &clawv1alpha1.ModelSpec{SystemPrompt: coder.prompt}},
+	}})
+	desc := got[0].Description
+	if !utf8.ValidString(desc) {
+		t.Errorf("router description is cut mid-character: %q", desc)
+	}
+	for _, want := range []string{"review code", "ship code changes", "merge/pull requests", "GitLab, GitHub"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("router description should mention %q: %q", want, desc)
+		}
+	}
+	// A seeded agent with declared secrets could not start until they exist and
+	// are approved, so the preset must work from on-demand requests alone.
+	if strings.Contains(coder.prompt, "/var/run/claw/secrets") {
+		t.Error("the persona must not hard-code secret paths — the harness notes own that")
 	}
 }

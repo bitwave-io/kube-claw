@@ -290,6 +290,7 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("GET /ui/secrets", s.secretsPage)
 	mux.HandleFunc("POST /ui/secrets/rotate", s.rotateSecret)
 	mux.HandleFunc("POST /ui/secrets/delete", s.deleteSecret)
+	mux.HandleFunc("GET /ui/code-hosts", s.codeHostsPage)
 	mux.HandleFunc("GET /ui/requests", s.requestsPage)
 	mux.HandleFunc("POST /ui/requests/approve", s.uiApproveRequest)
 	mux.HandleFunc("POST /ui/requests/deny", s.uiDenyRequest)

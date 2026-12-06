@@ -58,6 +58,17 @@ cloud-images:
 	docker build -f images/aws/Dockerfile    -t kube-claw-aws:$(IMAGE_TAG) .
 	docker build -f images/azure/Dockerfile  -t kube-claw-azure:$(IMAGE_TAG) .
 
+# The coding base image (Claude Code + git/glab/gh/acli; docs/coding-agent.md).
+# Large; registered by the controller on startup as base image "coding".
+# test-coding-image runs its hook/credential-helper tests (no Docker needed).
+.PHONY: coding-image
+coding-image:
+	docker build -f images/coding/Dockerfile --build-arg VERSION=$(VERSION) -t kube-claw-coding:$(IMAGE_TAG) .
+
+.PHONY: test-coding-image
+test-coding-image:
+	./images/coding/test.sh
+
 .PHONY: fmt
 fmt:
 	go fmt ./...

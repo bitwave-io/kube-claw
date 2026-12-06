@@ -217,6 +217,18 @@ adaptive thinking) with four tools:
 Without an Anthropic key the runner falls back to a stub (still proves the
 materialize → respond path).
 
+### The coding agent
+
+The seeded `coder` agent (base image `coding`) reviews code and ships changes:
+it clones the repository, does the work, commits, pushes a branch and opens a
+merge/pull request. Its turns are run by **Claude Code** instead of the loop
+above, with `git`, `glab`, `gh` and `acli` installed and three hooks baked in: a
+push guard (no protected branches, no force-pushes), mid-task delivery of new
+Slack messages, and a commit-and-push-before-you-finish check. Repository tokens
+are requested on demand and stay in files — never in the agent's environment or
+context — and the model API key never enters the agent's process at all.
+See [`docs/coding-agent.md`](docs/coding-agent.md).
+
 ### Models (multi-provider)
 
 The admin UI's **Models** page is the LLM registry. Two ways to populate it:
@@ -474,6 +486,7 @@ controller/runner, or add a new agent **base image** (extra CLIs/tooling).
 | `images/gcloud/Dockerfile` | `kube-claw-gcloud` | base image: Google Cloud SDK (`gcloud`, `bq`) |
 | `images/aws/Dockerfile` | `kube-claw-aws` | base image: AWS CLI v2 |
 | `images/azure/Dockerfile` | `kube-claw-azure` | base image: Azure CLI (`az`) |
+| `images/coding/Dockerfile` | `kube-claw-coding` | base image: Claude Code + `git`, `glab`, `gh`, `acli` ([coding agent](docs/coding-agent.md)) |
 
 A **base image** bundles the claw bootstrap + runner with whatever CLIs an agent's
 `bash` tool needs. Copy `images/gcloud/Dockerfile` as a template for a new one.
@@ -557,7 +570,7 @@ Code layout:
 | `api/v1alpha1` | the `Agent` CRD |
 | `cmd/claw-controller` | control-plane entrypoint |
 | `cmd/claw-supervisor` | self-update plane entrypoint (DESIGN.md §24) |
-| `cmd/claw-runner` | the agent loop (Claude tool-use) |
+| `cmd/claw-runner` | the agent loop (Claude tool-use), and the Claude Code harness for the coding image |
 | `cmd/claw-bootstrap` | PID1: `/login` → materialize → exec runner |
 | `cmd/claw` | the `claw` CLI |
 | `internal/controller` | the Agent reconciler |
@@ -571,7 +584,7 @@ Code layout:
 | `internal/store` | the `Store` interface (`sqlite` impl) |
 | `internal/workloads` | the run Job builder |
 | `charts/` | Helm chart (`claw`) + raw CRD manifests (`crds/`) |
-| `images/` | base-image Dockerfiles (`gcloud`, `aws`, `azure`) |
+| `images/` | base-image Dockerfiles (`gcloud`, `aws`, `azure`, `coding`) |
 
 ---
 
@@ -581,9 +594,10 @@ MVP, actively developed. Working: the agent loop, secret authority + grants,
 on-demand `request_secret`, warm multi-turn sessions with history replay, the
 Slack connector (routing, onboarding, reactions), external connectors (API-key
 ingest + signed callbacks), git-repo access grants (read/write, request→approve),
-the LLM agent router, the base-image registry, the admin UI, and the
+the LLM agent router, the base-image registry, the admin UI, the
 self-update plane (supervisor-owned controller, Slack-approved digest-pinned
-upgrades, auto-rollback).
+upgrades, auto-rollback), and the coding agent (Claude Code harness with push
+guard hooks; `git`/`glab`/`gh`/`acli`).
 
 **Not yet done / hardening:** auth + TLS on the rest of the `/v1` API (connector
 ingest/management are authenticated; the core API is still cluster-internal

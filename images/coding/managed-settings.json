@@ -1,0 +1,25 @@
+{
+  "allowManagedHooksOnly": true,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Grep|Glob|Edit|Write|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "/usr/local/lib/claw/hooks/guard.sh", "timeout": 15 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "/usr/local/lib/claw/hooks/inbox.sh", "timeout": 10 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "/usr/local/lib/claw/hooks/finish.sh", "timeout": 30 }]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": ["Read(//var/run/claw/secrets/**)", "Edit(//var/run/claw/secrets/**)"]
+  }
+}

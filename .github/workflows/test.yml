@@ -31,6 +31,11 @@ jobs:
         run: go vet ./...
       - name: unit tests
         run: go test ./...
+      - name: coding image hooks + credential helpers
+        # The push guard, the finish/inbox hooks and the glab/gh/acli credential
+        # wrappers shipped in images/coding are shell — exercised directly (bash,
+        # git and jq only; no image build, no network).
+        run: ./images/coding/test.sh
       - name: envtest (real apiserver)
         run: |
           KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@latest use -p path)" \

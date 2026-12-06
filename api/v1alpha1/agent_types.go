@@ -1,6 +1,10 @@
 package v1alpha1
 
 import (
+	"encoding/json"
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -220,6 +224,64 @@ func (a *Agent) SetDisabled(disabled bool) {
 		a.Annotations = map[string]string{}
 	}
 	a.Annotations[AnnotationDisabled] = "true"
+}
+
+// AnnotationResources overrides the run pod's CPU/memory requests and limits.
+// Its value is a JSON core/v1 ResourceRequirements, e.g.
+//
+//	claw.run/resources: '{"requests":{"cpu":"500m","memory":"1Gi"},"limits":{"cpu":"2","memory":"4Gi"}}'
+//
+// Values given here are layered per resource over the agent's defaults: the
+// small sizing meant for the built-in tool loop (100m/128Mi requests, 500m/256Mi
+// limits), or what its base image asks for — the "coding" base image runs
+// Claude Code plus builds and tests and defaults to 500m/1Gi requests, 2/4Gi
+// limits (workloads.BaseImageDefaults).
+//
+// AnnotationMaxSessionDuration raises (or lowers) the hard ceiling on one
+// session pod's lifetime: a Go duration such as "2h". The idle timeout is the
+// normal control; this only stops a wedged pod living forever. Unset → 30m
+// (2h on the "coding" base image).
+//
+// Both are annotations for the reasons AnnotationDisabled is: pod sizing must
+// not change the spec hash secret grants are bound to, and a new spec field
+// would be silently pruned on installs that self-update without a CRD upgrade.
+const (
+	AnnotationResources          = "claw.run/resources"
+	AnnotationMaxSessionDuration = "claw.run/max-session-duration"
+)
+
+// Resources returns the agent's pod sizing override, or nil when none is set.
+// A malformed annotation returns an error (and nil) so the caller can log it
+// and launch with the defaults rather than fail the run.
+func (a *Agent) Resources() (*corev1.ResourceRequirements, error) {
+	raw := a.Annotations[AnnotationResources]
+	if raw == "" {
+		return nil, nil
+	}
+	var res corev1.ResourceRequirements
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return nil, fmt.Errorf("annotation %s: %w", AnnotationResources, err)
+	}
+	return &res, nil
+}
+
+// SetResources stores a pod sizing override in AnnotationResources.
+func (a *Agent) SetResources(res corev1.ResourceRequirements) error {
+	b, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	if a.Annotations == nil {
+		a.Annotations = map[string]string{}
+	}
+	a.Annotations[AnnotationResources] = string(b)
+	return nil
+}
+
+// MaxSessionDuration returns the raw AnnotationMaxSessionDuration value ("" when
+// unset); the Job builder parses it.
+func (a *Agent) MaxSessionDuration() string {
+	return a.Annotations[AnnotationMaxSessionDuration]
 }
 
 func init() {

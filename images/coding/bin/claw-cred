@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# claw-cred <service> <field> — print one field of a code-host credential that
+# kube-claw materialized into this pod. Internal plumbing for the git credential
+# helper and the glab/gh/acli wrappers; it is what keeps tokens in files and out
+# of the agent's environment and context.
+#
+#   service: gitlab | github | bitbucket | atlassian
+#   field:   token | host | user | email | site
+#
+# A credential is a kube-claw secret with a conventional name, found at either
+#   $CLAW_SECRETS_DIR/<service>-token        (declared on the agent)
+#   $CLAW_SECRETS_DIR/<service>-token.json   (installed by request_secret)
+# or at the path in $<SERVICE>_TOKEN_FILE (a declared secret's delivery env).
+#
+# Its value is either the bare token, or a JSON object when more is needed:
+#   gitlab-token     {"token":"glpat-…","host":"gitlab.example.com"}
+#   github-token     {"token":"ghp_…","host":"ghe.example.com"}
+#   bitbucket-token  {"token":"…","user":"x-token-auth"}
+#   atlassian-token  {"site":"acme.atlassian.net","email":"bot@acme.com","token":"…"}
+#
+# The host a token is sent to comes ONLY from the secret (human-provided,
+# approved): a bare token belongs to the public host, a self-hosted one says so
+# in its JSON. It never comes from the repository being worked on, and never
+# from the environment — $GITLAB_HOST / $GH_HOST can be set on any command line,
+# and a host read from there would send the token wherever the caller pointed.
+# Exits 1 when the credential or the field isn't there.
+set -euo pipefail
+
+service="${1:-}"
+field="${2:-token}"
+case "$service" in
+  gitlab | github | bitbucket | atlassian) ;;
+  *) echo "usage: claw-cred <gitlab|github|bitbucket|atlassian> <field>" >&2; exit 2 ;;
+esac
+
+dir="${CLAW_SECRETS_DIR:-/var/run/claw/secrets}"
+upper="$(printf '%s' "$service" | tr '[:lower:]' '[:upper:]')"
+env_file_var="${upper}_TOKEN_FILE"
+file=""
+for f in "${!env_file_var:-}" "$dir/$service-token.json" "$dir/$service-token"; do
+  if [ -n "$f" ] && [ -r "$f" ] && [ -s "$f" ]; then
+    file="$f"
+    break
+  fi
+done
+[ -n "$file" ] || exit 1
+
+trim() { tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+
+val=""
+if jq -e 'type == "object"' "$file" >/dev/null 2>&1; then
+  val="$(jq -r --arg f "$field" '.[$f] // empty | tostring' "$file" | trim)"
+elif [ "$field" = token ]; then
+  val="$(trim <"$file")"
+fi
+
+# A host is a bare, lowercase hostname[:port] — tolerate a pasted URL.
+if [ "$field" = host ] || [ "$field" = site ]; then
+  val="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]' | sed -e 's#^[a-z][a-z0-9+.-]*://##' -e 's#/.*$##')"
+fi
+
+if [ -z "$val" ]; then
+  case "$service:$field" in
+    gitlab:host) val="gitlab.com" ;;
+    github:host) val="github.com" ;;
+    bitbucket:host) val="bitbucket.org" ;;
+    # The username git sends alongside a token, per host convention.
+    gitlab:user) val="oauth2" ;;
+    github:user) val="x-access-token" ;;
+    bitbucket:user) val="x-token-auth" ;;
+  esac
+fi
+
+[ -n "$val" ] || exit 1
+printf '%s' "$val"

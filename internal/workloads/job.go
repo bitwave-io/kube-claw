@@ -80,6 +80,78 @@ func ApplyTaskMode(job *batchv1.Job, trigger string, turnTimeout time.Duration) 
 	}
 }
 
+// BaseImageDefaults returns the pod sizing and session ceiling a seeded base
+// image needs when they differ from the small defaults below (nil and "" for
+// every image that fits them).
+//
+// The "coding" image runs Claude Code plus the project's own builds and tests:
+// that does not fit in 256Mi, and a change is rarely done in the default 30
+// minutes. Keying this on the base image — rather than stamping it on the
+// seeded agent — means any agent pointed at that image works, and the numbers
+// can change in a release (seeded agents are create-only and never updated).
+// An agent on a custom image built FROM it sets the claw.run/* annotations.
+func BaseImageDefaults(baseImageRef string) (*corev1.ResourceRequirements, string) {
+	if baseImageRef != "coding" {
+		return nil, ""
+	}
+	return &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("4Gi")},
+	}, "2h"
+}
+
+// ApplyAgentOverrides applies optional pod sizing to a run Job: a CPU/memory
+// override and a session ceiling (the pod's hard lifetime limit). It is called
+// with the base image's defaults (BaseImageDefaults) and then with the agent's
+// own claw.run/* annotations, so the agent's values win. No-ops when unset, so
+// agents that set neither keep the small defaults below. Call it BEFORE
+// ApplyTaskMode — task mode only ever raises the deadline, so a queue task's
+// budget still wins.
+func ApplyAgentOverrides(job *batchv1.Job, res *corev1.ResourceRequirements, maxSession string) {
+	if res != nil {
+		c := &job.Spec.Template.Spec.Containers[0]
+		c.Resources = mergeResources(c.Resources, *res)
+	}
+	if d, err := time.ParseDuration(maxSession); err == nil && d >= time.Minute {
+		deadline := int64(d / time.Second)
+		job.Spec.ActiveDeadlineSeconds = &deadline
+	}
+}
+
+// mergeResources layers an agent's explicit requests/limits over the defaults,
+// per resource. A value set on only one side can cross the default on the
+// other (limits.memory=64Mi under the 128Mi default request, or requests.cpu=2
+// over the 500m default limit) — the apiserver rejects a pod whose request
+// exceeds its limit, and a rejected Job would be retried forever. So the side
+// the agent did NOT set follows the side it did.
+func mergeResources(def, over corev1.ResourceRequirements) corev1.ResourceRequirements {
+	out := corev1.ResourceRequirements{Requests: corev1.ResourceList{}, Limits: corev1.ResourceList{}}
+	for k, v := range def.Requests {
+		out.Requests[k] = v
+	}
+	for k, v := range def.Limits {
+		out.Limits[k] = v
+	}
+	for k, v := range over.Requests {
+		out.Requests[k] = v
+	}
+	for k, v := range over.Limits {
+		out.Limits[k] = v
+	}
+	for name, req := range out.Requests {
+		lim, ok := out.Limits[name]
+		if !ok || req.Cmp(lim) <= 0 {
+			continue
+		}
+		if _, limitSet := over.Limits[name]; limitSet {
+			out.Requests[name] = lim // explicit limit wins; pull the request down to it
+		} else {
+			out.Limits[name] = req // only the request was set; lift the default limit
+		}
+	}
+	return out
+}
+
 func buildJob(run store.Run, runnerImage string, env []corev1.EnvVar) *batchv1.Job {
 	backoff := int32(1)
 	ttl := int32(600)

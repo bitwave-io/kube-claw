@@ -377,6 +377,18 @@ func (e *Engine) launch(ctx context.Context, run store.Run, agent *clawv1alpha1.
 		idle = "5m"
 	}
 	job := workloads.BuildRunJob(run, image, e.ControllerURL, inputText(run.Input), prompt, resolveModel(agent), e.AnthropicSecret, idle)
+	// Pod sizing and session ceiling: what the agent's base image needs (the
+	// coding image is far heavier than the built-in loop), then the agent's own
+	// annotations on top. Both are no-ops for agents that have neither. A
+	// malformed sizing annotation launches with the defaults — failing the run
+	// would strand it over a typo.
+	imgRes, imgMax := workloads.BaseImageDefaults(agent.Spec.BaseImageRef)
+	workloads.ApplyAgentOverrides(job, imgRes, imgMax)
+	res, err := agent.Resources()
+	if err != nil {
+		lg.Error(err, "ignoring malformed pod sizing annotation")
+	}
+	workloads.ApplyAgentOverrides(job, res, agent.MaxSessionDuration())
 	// A Streams work item runs as an autonomous task: task persona +
 	// submit_result tool, and the binding's time budget instead of the chat
 	// turn's (DESIGN.md §25).

@@ -72,7 +72,7 @@ func main() {
 	flag.StringVar(&selfURL, "self-url", "http://claw-controller.claw-system.svc:8443", "in-cluster URL run pods use to reach the controller")
 	flag.StringVar(&anthropicSecret, "anthropic-secret", "claw-anthropic-key", "K8s secret (key \"api-key\") injected into run pods for the agent loop")
 	flag.StringVar(&defaultAgent, "default-agent", "general", "agent assigned when a Slack channel is onboarded")
-	flag.StringVar(&cloudBaseImages, "cloud-base-images", "", "comma-separated name=image overrides for the seeded cloud base images (gcloud/aws/azure); empty = derive from --runner-image")
+	flag.StringVar(&cloudBaseImages, "cloud-base-images", "", "comma-separated name=image overrides for the seeded base images (gcloud/aws/azure/coding); empty = derive from --runner-image")
 	flag.DurationVar(&artifactTTL, "artifact-ttl", 24*time.Hour, "default lifetime of published-document share links")
 	flag.DurationVar(&artifactMaxTTL, "artifact-max-ttl", 7*24*time.Hour, "cap on per-publish share-link lifetime overrides")
 	flag.BoolVar(&enableRouter, "enable-router", true, "run the embedded Slack router")
@@ -346,18 +346,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Pre-register the cloud base images (gcloud/aws/azure) so an agent can be
-	// pointed at one out of the box (e.g. a cloud-ops agent needs the gcloud CLI;
-	// the default runner image deliberately has no cloud tooling). Idempotent
-	// upsert — refreshes the image ref to the deployed tag on every boot.
+	// Pre-register the preset base images (gcloud/aws/azure, and coding) so an
+	// agent can be pointed at one out of the box (e.g. a cloud-ops agent needs
+	// the gcloud CLI; the default runner image deliberately has no cloud or
+	// coding tooling). Idempotent upsert — refreshes the image ref to the
+	// deployed tag on every boot.
 	if err := seedCloudBaseImages(context.Background(), st, runnerImage, cloudBaseImages, version.Get()); err != nil {
 		log.Error(err, "unable to seed cloud base images")
 		os.Exit(1)
 	}
 
-	// Seed one agent per cloud provider, each pinned to that provider's base image.
-	// With the base images registered above, the LLM router can route a GCP/AWS/
-	// Azure request to the matching agent, whose baseImageRef resolves the right CLI.
+	// Seed one agent per preset, each pinned to its base image. With the base
+	// images registered above, the LLM router can route a GCP/AWS/Azure request —
+	// or a code review / code change — to the matching agent, whose baseImageRef
+	// resolves the right image.
 	if err := seedCloudAgents(context.Background(), mgr.GetConfig()); err != nil {
 		log.Error(err, "unable to seed cloud agents")
 		os.Exit(1)
@@ -432,10 +434,11 @@ func seedDefaultAgent(ctx context.Context, cfg *rest.Config, name string) error 
 	})
 }
 
-// cloudAgentDef is a seeded cloud-ops agent: a name, its base image, and a prompt
-// the LLM router matches requests against (so a GCP question routes to the gcloud
-// agent, etc.). The baseImageRef must name a registered base image (seeded by
-// seedCloudBaseImages) — that's the link that gets the right CLI into the run.
+// cloudAgentDef is a seeded preset agent (the cloud-ops agents, and the coding
+// agent): a name, its base image, and a prompt the LLM router matches requests
+// against (so a GCP question routes to the gcloud agent, etc.). The baseImageRef
+// must name a registered base image (seeded by seedCloudBaseImages) — that's the
+// link that gets the right CLI into the run.
 type cloudAgentDef struct{ name, display, baseImageRef, prompt string }
 
 var cloudAgentDefs = []cloudAgentDef{
@@ -451,13 +454,39 @@ var cloudAgentDefs = []cloudAgentDef{
 		name: "azure-ops", display: "Azure Operations", baseImageRef: "azure",
 		prompt: "You are a Microsoft Azure operations assistant. You run in a sandboxed Linux container with the az CLI pre-installed. Use it to investigate and answer questions about Azure: cost management / billing analysis, Monitor, RBAC, AKS, storage, and general resource inspection. Request credentials via the secret tool when you need them. Prefer concrete, numbers-backed answers from live queries over generic advice.",
 	},
+	{
+		// The coding preset (images/coding, docs/coding-agent.md): this agent's
+		// turns run on Claude Code rather than the built-in loop, and its pod is
+		// sized by workloads.BaseImageDefaults. It declares no secrets — a seeded
+		// agent with declared secrets could not start until someone created and
+		// approved them — so it asks for a repository token the first time it
+		// needs one (request_secret).
+		name: "coder", display: "Coding Agent", baseImageRef: "coding",
+		prompt: coderPrompt,
+	},
 }
 
-// seedCloudAgents pre-registers one agent per cloud provider, each pinned to that
-// provider's base image. Combined with seedCloudBaseImages, this gives the LLM
-// router three capability-distinct agents to route to: a GCP/AWS/Azure request is
-// matched (by these prompts) to the matching agent, whose baseImageRef then
-// resolves the right CLI image for the run. Idempotent + create-only.
+// coderPrompt is the seeded coding agent's persona. The mechanics (how the CLIs
+// authenticate, which secret names to request, the protected-branch rules) are
+// added by claw-runner's harness notes so they stay true to the image; this is
+// the working method. The LLM router matches requests against its first 300
+// characters, so the opening sentence says what the agent is for.
+const coderPrompt = `You are a software engineering agent: you review code and you ship code changes — reviewing merge/pull requests and branches, fixing bugs, small features, refactors, dependency and CI fixes, and work described in Jira tickets, in GitLab, GitHub or Bitbucket repositories. You run as Claude Code in a sandboxed Linux container with git, glab, gh and acli installed.
+
+First find the code: if the request does not make the repository (and for a review, the merge/pull request or branch) unambiguous, ask instead of guessing. Clone over HTTPS into your workspace and read the repository's own instructions (README, CONTRIBUTING, CLAUDE.md or AGENTS.md) before you judge or change anything.
+
+When asked to REVIEW: read the change in the context of the code around it, not just the diff, and run the tests or linters when that is cheap. Report findings in order of severity — each with file:line, what goes wrong and a concrete fix — and say so plainly when you found nothing worth raising. Reviewing is read-only: do not push commits or post comments on the request unless you were asked to; offer instead.
+
+When asked to CHANGE code: work on a new branch, never the default branch. Keep the change as small as the task allows and in the style of the code around it. Run the project's tests and linters. Commit with a message that says what changed and why, push the branch, and open a merge/pull request when you were asked to deliver the change (otherwise say the branch is pushed and offer one). Never merge it yourself.
+
+Your reply after a change: what you changed and why, the branch, the merge/pull request link, and the test result exactly as it was — if tests failed or you could not run them, say that. Never report work as done that is not pushed.`
+
+// seedCloudAgents pre-registers one agent per preset — a cloud provider, or the
+// coding agent — each pinned to its base image. Combined with
+// seedCloudBaseImages, this gives the LLM router capability-distinct agents to
+// route to: a GCP/AWS/Azure request, or a code review / code change, is matched
+// (by these prompts) to the matching agent, whose baseImageRef then resolves the
+// right image for the run. Idempotent + create-only.
 func seedCloudAgents(ctx context.Context, cfg *rest.Config) error {
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
@@ -508,10 +537,12 @@ var cloudBaseImageDefs = []cloudBaseImage{
 	{"gcloud", "Google Cloud SDK (gcloud, bq) — GCP cost/billing/logging queries"},
 	{"aws", "AWS CLI v2 (sts, ce) — AWS cost/usage queries"},
 	{"azure", "Azure CLI (az) — Azure cost/usage queries"},
+	{"coding", "Claude Code with git, glab, gh and acli — review code, commit and push changes, open merge/pull requests"},
 }
 
-// seedCloudBaseImages registers the gcloud/aws/azure base images so agents can
-// reference them without an operator running `claw baseimage create` by hand.
+// seedCloudBaseImages registers the preset base images (gcloud/aws/azure, and
+// coding) so agents can reference them without an operator running
+// `claw baseimage create` by hand.
 //
 // Each image ref is derived from runnerImage by swapping the "kube-claw-runner"
 // component for "kube-claw-<name>" (the naming scripts/build-push-gke.sh uses),

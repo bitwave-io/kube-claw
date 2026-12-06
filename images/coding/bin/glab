@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# glab wrapper: attach the materialized GitLab token for this one invocation.
+# See claw-wrap-lib.sh for why this is a wrapper rather than an env var.
+set -uo pipefail
+# Invoked through a /usr/local/bin symlink: resolve it to find our siblings.
+self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || self="${BASH_SOURCE[0]}"
+. "$(dirname "$self")/claw-wrap-lib.sh"
+
+real="${CLAW_REAL_GLAB:-/usr/bin/glab}"
+refuse_token_print glab "$@"
+
+if token="$(claw_cred gitlab token)"; then
+  host="$(claw_cred gitlab host)"
+  other="$({ remote_hosts; arg_hosts "$@"; } | foreign_host "$host")"
+  if [ -n "$other" ]; then
+    echo "claw: not attaching the GitLab token — it is for $host, but this command targets $other." >&2
+  else
+    export GITLAB_TOKEN="$token" GITLAB_HOST="$host"
+  fi
+fi
+# glab sends GITLAB_TOKEN to whatever these name, so they are ours to set (the
+# host comes from the credential above), never the caller's.
+unset GITLAB_API_HOST GL_HOST GITLAB_URI
+export GLAB_NO_PROMPT=1 GLAB_CHECK_UPDATE=false GLAB_SEND_TELEMETRY=false
+exec "$real" "$@"

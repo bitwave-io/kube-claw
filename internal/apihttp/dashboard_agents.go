@@ -117,6 +117,7 @@ type agentFormData struct {
 	Phase     string
 	Disabled  bool
 	IsDefault bool // Slack's fallback agent — can't be disabled
+	HasCoding bool // the "coding" toolbox is registered: offer the code-host guide
 }
 
 func (s *Server) agentNewPage(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +162,7 @@ func (s *Server) agentFormBase(r *http.Request) agentFormData {
 		d.SecretsAv, _ = tx.ListSecrets()
 		return nil
 	})
+	d.HasCoding = hasImage(d.Images, "coding")
 	d.Error, d.Notice = r.URL.Query().Get("error"), r.URL.Query().Get("notice")
 	return d
 }
@@ -206,6 +208,7 @@ const agentFormBody = `{{define "actions"}}{{if .D.Form.Edit}}<div class=page-ac
 <span class=choice-body><span class=choice-title>Keep its custom image</span><span class="small muted mono">{{.Form.CustomImage}}</span></span></label>{{end}}
 </div>
 <div class=help>The container the agent works in — which CLIs and runtimes it has. Admins manage this list.</div></div>
+{{if .HasCoding}}<div class="callout callout-info" data-show-when="toolbox=coding">{{icon "info"}}<div class=callout-body>This toolbox reads and pushes code with a GitLab or GitHub token. <a href=/ui/code-hosts>Set one up securely</a> before its first task.</div></div>{{end}}
 
 <div class=field><span class=label>Secrets it may ask for</span>
 {{if .SecretsAv}}<div class=check-list>{{range .SecretsAv}}<label class=check><input type=checkbox name=secrets value="{{.Name}}"{{if index $.D.Form.Secrets .Name}} checked{{end}}>
