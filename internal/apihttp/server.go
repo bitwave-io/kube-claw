@@ -185,6 +185,14 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	// Bare host → console. The ingress routes exactly "/" here so visiting the
+	// domain lands on /ui (which then sends unauthenticated browsers to sign-in)
+	// instead of the load balancer's "no service rules" 404. Auth-exempt: the
+	// redirect reveals nothing, and {$} matches "/" only — every other path
+	// still goes through the admin gate.
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ui", http.StatusFound)
+	})
 	// Sign-in page (account mechanism): GET renders the form, POST verifies
 	// credentials and sets the session cookie. Logout clears it.
 	if s.Admin != nil {
@@ -423,7 +431,7 @@ func (s *Server) withAdmin(next http.Handler) http.Handler {
 // admin health probe, the account sign-in page, and the OIDC login/callback/
 // logout endpoints (the means by which one authenticates).
 func isAdminAuthExempt(ch *adminauth.Chain, path string) bool {
-	if path == "/admin/healthz" {
+	if path == "/admin/healthz" || path == "/" {
 		return true
 	}
 	if ch == nil {
