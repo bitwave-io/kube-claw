@@ -812,3 +812,8 @@ fieldset.bare[disabled] { opacity: .85; }
 .back-link { display: inline-flex; align-items: center; gap: 4px; }
 .back-link .icon { width: 14px; height: 14px; transform: rotate(180deg); }
 .table-note { margin: 8px 0 0; }
+.input-row { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.input-row > select, .input-row > input { flex: 1; min-width: 0; }
+.input-row > .btn-secondary { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; }
+.input-row .icon { width: 15px; height: 15px; }
+.help.help-bad { color: var(--bad); }

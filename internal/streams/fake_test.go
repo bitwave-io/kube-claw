@@ -25,7 +25,8 @@ type fakeStreams struct {
 	tokenExchanges         int
 
 	stream        Stream
-	outputSchema  string // when set, submit output must be an object with a "summary" string
+	extra         []Stream // more streams the agent can see, served on a second page
+	outputSchema  string   // when set, submit output must be an object with a "summary" string
 	items         []*fakeItem
 	commands      []string // command types received, in order
 	failNextRenew string   // error code to return on the next renew
@@ -99,7 +100,29 @@ func (f *fakeStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/work":
-		writeJSON(w, http.StatusOK, map[string]any{"queues": []Stream{f.stream}, "items": []Item{}})
+		q := r.URL.Query()
+		if id := q.Get("queueId"); id != "" {
+			out := []Stream{}
+			for _, s := range append([]Stream{f.stream}, f.extra...) {
+				if s.ID == id {
+					out = append(out, s)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"queues": out, "items": []Item{}})
+			return
+		}
+		if q.Get("queueCursor") == "p2" {
+			writeJSON(w, http.StatusOK, map[string]any{"queues": f.extra, "items": []Item{}})
+			return
+		}
+		page := map[string]any{"queues": []Stream{}, "items": []Item{}}
+		if f.stream.ID != "" {
+			page["queues"] = []Stream{f.stream}
+		}
+		if len(f.extra) > 0 {
+			page["nextQueueCursor"] = "p2"
+		}
+		writeJSON(w, http.StatusOK, page)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/work/commands":
 		var cmd struct {
 			Type    string         `json:"type"`

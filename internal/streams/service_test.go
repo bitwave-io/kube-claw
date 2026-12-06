@@ -3,6 +3,7 @@ package streams
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -452,5 +453,70 @@ func TestNoClaimWhenAgentDisabled(t *testing.T) {
 	svc.Tick(context.Background())
 	if f.status("w-1") != "claimed" {
 		t.Fatal("expected a claim once the agent is re-enabled")
+	}
+}
+
+func TestDiscoverAndAutoPickStream(t *testing.T) {
+	f, srv := newFakeStreams(t)
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	// One stream: no id or name needed — the binding takes the stream's.
+	b, err := svc.CreateBinding(ctx, BindingInput{BaseURL: srv.URL, ClientID: "ac_test",
+		Secret: "str_client_secret", AgentName: "mapper"}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.StreamID != f.stream.ID || b.Name != "Ticker mapping" {
+		t.Fatalf("auto-picked binding = %+v", b)
+	}
+
+	// Several streams across pages: discovery lists them all, sorted by name;
+	// a create without a pick asks for one.
+	f.extra = []Stream{{ID: "q-2", Name: "Address cleanup"}, {ID: "q-3", Name: "Vendor dedupe"}}
+	all, err := svc.DiscoverStreams(ctx, srv.URL, "ac_test", "str_client_secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 || all[0].Name != "Address cleanup" || all[2].Name != "Vendor dedupe" {
+		t.Fatalf("discovered = %+v", all)
+	}
+	_, err = svc.CreateBinding(ctx, BindingInput{BaseURL: srv.URL, ClientID: "ac_test",
+		Secret: "str_client_secret", AgentName: "mapper"}, "test")
+	var choose *ChooseStreamError
+	if !errors.As(err, &choose) || len(choose.Streams) != 3 {
+		t.Fatalf("expected a choose-a-stream error, got %v", err)
+	}
+	// Picking one from a later page works.
+	b, err = svc.CreateBinding(ctx, BindingInput{BaseURL: srv.URL, StreamID: "q-3", ClientID: "ac_test",
+		Secret: "str_client_secret", AgentName: "mapper"}, "test")
+	if err != nil || b.StreamName != "Vendor dedupe" {
+		t.Fatalf("pick q-3 = %+v, %v", b, err)
+	}
+
+	// A stream the agent wasn't granted, a bad secret, and no streams at all
+	// each say what to do.
+	_, err = svc.CreateBinding(ctx, BindingInput{BaseURL: srv.URL, StreamID: "q-nope", ClientID: "ac_test",
+		Secret: "str_client_secret", AgentName: "mapper"}, "test")
+	if err == nil || !strings.Contains(err.Error(), "Agent access") {
+		t.Fatalf("ungranted stream err = %v", err)
+	}
+	if _, err := svc.DiscoverStreams(ctx, srv.URL, "ac_test", "wrong"); err == nil || !strings.Contains(err.Error(), "didn't accept this credential") {
+		t.Fatalf("bad secret err = %v", err)
+	}
+	f.stream, f.extra = Stream{}, nil
+	if _, err := svc.DiscoverStreams(ctx, srv.URL, "ac_test", "str_client_secret"); !errors.Is(err, ErrNoStreams) {
+		t.Fatalf("no streams err = %v", err)
+	}
+}
+
+func TestBlankBaseURLMeansStreamsCloud(t *testing.T) {
+	in := BindingInput{AgentName: "a"}
+	if err := normalize(&in); err != nil || in.BaseURL != DefaultBaseURL {
+		t.Fatalf("normalize base = %q, %v", in.BaseURL, err)
+	}
+	c, err := NewClient(Config{Secret: "tok"})
+	if err != nil || c.base.String() != DefaultBaseURL {
+		t.Fatalf("NewClient default = %v, %v", c, err)
 	}
 }

@@ -344,14 +344,20 @@ agent on each in its own sandboxed pod (up to a concurrency limit per queue),
 keeps the Streams lease alive while it works, and submits the agent's structured
 result. Empty queue = no pods.
 
-1. In Streams, create an **agent** with a client-credentials credential scoped to
-   `work:read work:claim work:submit`, and grant it the stream (`agentIds`).
-2. In kube-claw, add a binding under **Integrations → Streams** in the admin UI,
-   or with the CLI (the credential is read from stdin):
+1. In Streams, open **Agents**, pick (or create) an agent and **create a
+   credential** for it (client credentials with `work:read work:claim
+   work:submit` — the defaults). Then open the stream's **settings → Agent
+   access** and add the agent. The agent's **kube-claw** tab in Streams shows
+   these steps.
+2. In kube-claw, go to **Workflows → New workflow → From a Streams queue**, paste
+   the client ID and secret, and click **Find streams** — kube-claw lists the
+   streams that agent can work. No URL or stream ID is needed for Streams cloud
+   (admins can point at a self-hosted Streams). Or use the CLI (the credential is
+   read from stdin; `--stream` is only needed when the agent sees several):
 
    ```sh
-   echo "$STREAMS_CLIENT_SECRET" | claw streams create --name tickers \
-     --stream q_123 --client-id ac_456 --agent mapper --concurrency 4 \
+   echo "$STREAMS_CLIENT_SECRET" | claw streams create --client-id ac_456 \
+     --agent mapper --concurrency 4 \
      --instructions "Map each ticker to its ISO 10383 MIC."
    claw streams list        # in-flight counts, last poll, last error
    claw streams tasks sb-…  # recent items and their runs

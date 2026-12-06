@@ -303,6 +303,7 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("GET /ui/workflows", s.workflowsPage)
 	mux.HandleFunc("GET /ui/workflows/new", s.workflowNewPage)
 	mux.HandleFunc("POST /ui/workflows/create", s.uiCreateWorkflow)
+	mux.HandleFunc("POST /ui/workflows/streams-lookup", s.uiStreamsLookup)
 	mux.HandleFunc("POST /ui/workflows/toggle", s.uiToggleWorkflow)
 	mux.HandleFunc("POST /ui/workflows/delete", s.uiDeleteWorkflow)
 	// Pages folded into Agents/Workflows keep their old links working.
