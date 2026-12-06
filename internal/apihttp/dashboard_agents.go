@@ -18,9 +18,13 @@ import (
 
 // Agent builder (DESIGN.md §26). Anyone signed in can create an agent from the
 // building blocks admins curate — a registered base image ("toolbox") and the
-// secrets it may *ask* for (each grant still needs a granter's approval).
+// SHARED secrets it may *ask* for (each grant still needs a granter's approval).
 // Changing or deleting an agent needs its creator or an admin, because an
 // agent's instructions decide what it does with any secrets it holds.
+//
+// An agent can also hold PRIVATE secrets (DESIGN.md §29, agentsecrets.go):
+// its creator's alone to set, outside the shared catalog, and locked whenever
+// anyone else changes the agent.
 
 const agentsNS = "claw-agents"
 
@@ -32,7 +36,7 @@ const secretMountDir = "/var/run/claw/secrets/"
 
 type agentCard struct {
 	Name, Title, Initial, Summary, Toolbox, Phase, Owner string
-	Workflows, Secrets                                   int
+	Workflows, Secrets, Private                          int
 	CanManage, Disabled                                  bool
 }
 
@@ -40,13 +44,17 @@ func (s *Server) agentsPage(w http.ResponseWriter, r *http.Request) {
 	var list clawv1alpha1.AgentList
 	_ = s.Reader.List(r.Context(), &list, client.InNamespace(agentsNS))
 	wfs := s.listWorkflows(r)
+	private := map[string]int{}
+	if s.AgentSecrets != nil {
+		private = s.AgentSecrets.Holders(r.Context(), agentsNS)
+	}
 	var cards []agentCard
 	for _, a := range list.Items {
 		owner := a.Annotations[annCreatedBy]
 		c := agentCard{Name: a.Name, Title: agentTitle(&a), Summary: firstLine(s.agentInstructions(r, &a), 220),
 			Toolbox: a.Spec.BaseImageRef, Phase: a.Status.Phase, Owner: ownerLabel(r, owner),
-			Workflows: len(workflowsFor(wfs, a.Name)), Secrets: len(a.Spec.Secrets), CanManage: canManage(r, owner),
-			Disabled: a.IsDisabled()}
+			Workflows: len(workflowsFor(wfs, a.Name)), Secrets: len(a.Spec.Secrets), Private: private[a.Name],
+			CanManage: canManage(r, owner), Disabled: a.IsDisabled()}
 		if c.Toolbox == "" && a.Spec.Image != "" {
 			c.Toolbox = "custom image"
 		}
@@ -83,9 +91,10 @@ const agentsBody = `{{define "actions"}}<div class=page-actions><a class="btn bt
 <p class="agent-card-desc clamp-3">{{if .Summary}}{{.Summary}}{{else}}<span class=faint>No instructions yet.</span>{{end}}</p>
 <div class=agent-card-meta>{{if .Toolbox}}<span class=badge>{{icon "layers"}}{{.Toolbox}}</span>{{end}}
 <span class="badge{{if .Workflows}} badge-accent{{end}}">{{icon "zap"}}{{plural .Workflows "workflow"}}</span>
-{{if .Secrets}}<span class=badge>{{icon "key"}}{{plural .Secrets "secret"}}</span>{{end}}</div>
+{{if .Secrets}}<span class=badge>{{icon "key"}}{{plural .Secrets "shared secret"}}</span>{{end}}
+{{if .Private}}<span class=badge title="Only this agent can use it; only its creator's workflows can run it">{{icon "lock"}}{{plural .Private "private secret"}}</span>{{end}}</div>
 <div class=agent-card-foot><span class="small muted">{{if .Owner}}by {{.Owner}}{{else}}managed by admins{{end}}</span>
-<div class=cell-actions><a class="btn btn-ghost btn-xs" href="/ui/workflows/new?agent={{.Name}}">{{icon "zap"}}Add workflow</a>
+<div class=cell-actions>{{if or (not .Private) (eq .Owner "you")}}<a class="btn btn-ghost btn-xs" href="/ui/workflows/new?agent={{.Name}}">{{icon "zap"}}Add workflow</a>{{end}}
 <a class="btn btn-secondary btn-xs" href="/ui/agents/edit?name={{.Name}}">{{if .CanManage}}Edit{{else}}View{{end}}</a></div></div>
 </article>{{end}}</div>
 {{else}}<div class=empty-state>{{icon "bot"}}<div class=empty-state-title>No agents yet</div>
@@ -118,6 +127,14 @@ type agentFormData struct {
 	Disabled  bool
 	IsDefault bool // Slack's fallback agent — can't be disabled
 	HasCoding bool // the "coding" toolbox is registered: offer the code-host guide
+
+	// Private secrets (DESIGN.md §29). Private is filled for the agent's
+	// creator only; everyone else gets the count and nothing more.
+	PrivateOn    bool
+	IsOwner      bool
+	Private      []privateSecretView
+	PrivateCount int
+	PrivateLock  string // why delivery is withheld ("" = it isn't)
 }
 
 func (s *Server) agentNewPage(w http.ResponseWriter, r *http.Request) {
@@ -151,6 +168,7 @@ func (s *Server) agentEditPage(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Workflows = workflowsFor(s.listWorkflows(r), a.Name)
 	d.Runs = s.recentRuns(r, 8, func(run store.Run) bool { return run.AgentName == a.Name })
+	s.privateSecretState(r, &a, &d)
 	s.renderAgentForm(w, r, http.StatusOK, d)
 }
 
@@ -182,12 +200,14 @@ func (s *Server) renderAgentForm(w http.ResponseWriter, r *http.Request, code in
 	s.renderDash(w, r, "agents", title, agentFormBody+runsTableTmpl, d)
 }
 
-const agentFormBody = `{{define "actions"}}{{if .D.Form.Edit}}<div class=page-actions><a class="btn btn-secondary btn-sm" href="/ui/workflows/new?agent={{.D.Form.Name}}">{{icon "zap"}}Add workflow</a></div>{{end}}{{end}}{{with .D}}
+const agentFormBody = `{{define "actions"}}{{if and .D.Form.Edit (or .D.IsOwner (not .D.PrivateCount))}}<div class=page-actions><a class="btn btn-secondary btn-sm" href="/ui/workflows/new?agent={{.D.Form.Name}}">{{icon "zap"}}Add workflow</a></div>{{end}}{{end}}{{with .D}}
 <p class=lede>{{if .Form.Edit}}<code>{{.Form.Name}}</code>{{if .Disabled}} · {{template "pill" "disabled"}}{{else if .Phase}} · {{template "pill" .Phase}}{{end}}{{if .Owner}} · created by {{.Owner}}{{end}}{{else}}Describe the job, pick a toolbox, and you're done. You can connect it to Slack, a schedule, a queue or your app afterwards.{{end}}</p>
 {{if .Error}}<div class="callout callout-bad">{{icon "alert"}}<div class=callout-body><div class=callout-title>That didn't work</div>{{.Error}}</div></div>{{end}}
 {{if .Notice}}<div class="callout callout-ok">{{icon "check"}}<div class=callout-body>{{.Notice}}</div></div>{{end}}
 {{if .Disabled}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>This agent is disabled</div>It takes no new runs: Slack won't route to it, and its workflows don't start it. Its settings, workflows and history are kept{{if .CanManage}} — <a href="#availability">enable it</a> to bring it back{{end}}.</div></div>{{end}}
-{{if and .Form.Edit (not .CanManage)}}<div class="callout callout-info">{{icon "info"}}<div class=callout-body>Only {{if .Owner}}{{.Owner}}{{else}}an admin{{end}} or an admin can change this agent. You can still use it in your own workflows.</div></div>{{end}}
+{{if and .Form.Edit (not .CanManage)}}<div class="callout callout-info">{{icon "info"}}<div class=callout-body>Only {{if .Owner}}{{.Owner}}{{else}}an admin{{end}} or an admin can change this agent.{{if .PrivateCount}} It holds a private secret, so only its creator can connect it to workflows.{{else}} You can still use it in your own workflows.{{end}}</div></div>{{end}}
+{{if and .PrivateCount .PrivateLock}}<div class="callout callout-warn">{{icon "lock"}}<div class=callout-body><div class=callout-title>Private {{if eq .PrivateCount 1}}secret{{else}}secrets{{end}} locked</div>This agent isn't being given its private {{if eq .PrivateCount 1}}secret{{else}}secrets{{end}} because {{.PrivateLock}}. Its runs wait until {{if .IsOwner}}you review the instructions, toolbox and settings below and press <b>Save changes</b>{{else}}{{.Owner}} reviews and saves it{{end}}.</div></div>
+{{else if and .PrivateCount .CanManage (not .IsOwner)}}<div class="callout callout-warn">{{icon "lock"}}<div class=callout-body><div class=callout-title>This agent holds {{plural .PrivateCount "private secret"}}</div>Only {{.Owner}} can use or change {{if eq .PrivateCount 1}}it{{else}}them{{end}}. If you save a change here, the agent stops receiving {{if eq .PrivateCount 1}}it{{else}}them{{end}} — and its runs wait — until {{.Owner}} reviews your change.</div></div>{{end}}
 {{if not .Images}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>No toolboxes yet</div>An admin needs to register a base image (on the Images page) before agents can be created.</div></div>{{end}}
 <form method=post action="{{if .Form.Edit}}/ui/agents/update{{else}}/ui/agents/create{{end}}" class="panel panel-narrow form agent-form">
 <fieldset class="bare"{{if not .CanManage}} disabled{{end}}>
@@ -210,11 +230,11 @@ const agentFormBody = `{{define "actions"}}{{if .D.Form.Edit}}<div class=page-ac
 <div class=help>The container the agent works in — which CLIs and runtimes it has. Admins manage this list.</div></div>
 {{if .HasCoding}}<div class="callout callout-info" data-show-when="toolbox=coding">{{icon "info"}}<div class=callout-body>This toolbox reads and pushes code with a GitLab or GitHub token. <a href=/ui/code-hosts>Set one up securely</a> before its first task.</div></div>{{end}}
 
-<div class=field><span class=label>Secrets it may ask for</span>
+<div class=field><span class=label>Shared secrets it may ask for</span>
 {{if .SecretsAv}}<div class=check-list>{{range .SecretsAv}}<label class=check><input type=checkbox name=secrets value="{{.Name}}"{{if index $.D.Form.Secrets .Name}} checked{{end}}>
 <span><code>{{.Name}}</code>{{if .Description}} <span class="small muted">— {{.Description}}</span>{{end}}</span></label>{{end}}</div>
-<div class=help>The agent can request these while it works. Every grant still needs approval from the secret's approvers.</div>
-{{else}}<div class="help">No secrets are registered yet.</div>{{end}}</div>
+<div class=help>These come from the install's shared list, which every agent can see. The agent can request the ones you tick while it works; every grant still needs approval from the secret's approvers.{{if .Form.Edit}} A secret meant for this agent alone goes under <a href="#private-secrets">Private secrets</a> instead.{{else}} A secret meant for this agent alone is a private secret — add it on the agent's page once it's created.{{end}}</div>
+{{else}}<div class="help">No shared secrets are registered yet.</div>{{end}}</div>
 
 <details class=disclosure><summary>Advanced</summary><div class="disclosure-body form-grid">
 <div class=field><label for=ag-idle>Keep warm after a reply</label><select id=ag-idle name=idleTimeout>
@@ -228,12 +248,40 @@ const agentFormBody = `{{define "actions"}}{{if .D.Form.Edit}}<div class=page-ac
 {{if .CanManage}}<div class=form-actions><button>{{if .Form.Edit}}Save changes{{else}}Create agent{{end}}</button><a class="btn btn-ghost" href="/ui/agents">Cancel</a></div>{{end}}
 </form>
 
+{{if and .Form.Edit .PrivateOn (or .IsOwner .PrivateCount)}}
+<div class=section-head id=private-secrets><h2>Private secrets</h2></div>
+{{if .IsOwner}}
+<p class="small muted">A private secret belongs to this agent alone. It is not in the shared secrets list, no other agent can ask for it, and nobody — admins included — can view, grant or copy it. Only you can set or remove it.</p>
+{{if .Private}}<div class=table-wrap><table><thead><tr><th>Name</th><th>What it's for</th><th>In the agent's container</th><th>Updated</th><th></th></tr></thead><tbody>
+{{range .Private}}<tr><td class=nowrap><code>{{.Name}}</code></td><td class=muted>{{if .Description}}{{.Description}}{{else}}<span class=faint>—</span>{{end}}</td>
+<td><code>{{.Path}}</code></td><td class=nowrap>{{template "ts" .UpdatedAt}}</td>
+<td class=actions><form method=post action=/ui/agents/secret/delete onsubmit="return confirm('Remove private secret {{.Name}}? The agent loses it from its next run and the value cannot be recovered.')">
+<input type=hidden name=name value="{{$.D.Form.Name}}"><input type=hidden name=secretName value="{{.Name}}">
+<button class="btn-danger btn-sm">Remove</button></form></td></tr>{{end}}
+</tbody></table></div>{{end}}
+<form method=post action=/ui/agents/secret class="panel panel-narrow form private-secret-form" autocomplete=off>
+<input type=hidden name=name value="{{.Form.Name}}">
+<div class=form-grid>
+<div class=field><label for=ps-name>Name</label><input id=ps-name name=secretName required class=mono placeholder="billing-api-key" pattern="[A-Za-z0-9._-]+" maxlength=128>
+<div class=help>Saving a name that already exists replaces its value.</div></div>
+<div class=field><label for=ps-desc>What it's for <span class=faint>(optional)</span></label><input id=ps-desc name=description maxlength=300 placeholder="API key for the billing service; send it as a Bearer token">
+<div class=help>The agent reads this, so say how to use it. Never put the value here.</div></div>
+</div>
+<div class=field><label for=ps-value>Value</label><textarea id=ps-value name=value required class=mono rows=4 spellcheck=false autocomplete=off placeholder="Paste the secret"></textarea>
+<div class=help>Stored encrypted and never shown again — not to you either. The agent finds it as a file at <code>/var/run/claw/secrets/private/&lt;name&gt;</code>.</div></div>
+<div class="callout callout-info">{{icon "info"}}<div class=callout-body>While it holds a private secret, this agent only runs from workflows <b>you</b> created — a schedule, a queue or a webhook. It can't answer in Slack and other people can't add it to their workflows, because whoever can talk to an agent can ask it for what it knows. If anyone else changes the agent, the secret locks until you review the change.</div></div>
+<div class=form-actions><button>Save private secret</button></div>
+</form>
+{{else}}<p class="small muted">{{icon "lock"}} This agent holds {{plural .PrivateCount "private secret"}} set by {{if .Owner}}{{.Owner}}{{else}}its creator{{end}}. Only they can see or change {{if eq .PrivateCount 1}}it{{else}}them{{end}}, and the agent only runs from workflows they created.</p>{{end}}
+{{end}}
+
 {{if .Form.Edit}}
-<div class=section-head><h2>Workflows</h2><a class="btn btn-ghost btn-sm" href="/ui/workflows/new?agent={{.Form.Name}}">{{icon "plus"}}Add</a></div>
+<div class=section-head><h2>Workflows</h2>{{if or .IsOwner (not .PrivateCount)}}<a class="btn btn-ghost btn-sm" href="/ui/workflows/new?agent={{.Form.Name}}">{{icon "plus"}}Add</a>{{end}}</div>
 {{if .Workflows}}<div class=table-wrap><table><thead><tr><th>Workflow</th><th>When</th><th>Then</th><th>Status</th></tr></thead><tbody>
 {{range .Workflows}}<tr><td><div class=cell-stack><span>{{.Title}}</span><span class=cell-sub>{{.KindLabel}}{{if .Owner}} · by {{.Owner}}{{end}}</span></div></td>
 <td class=muted>{{.When}}</td><td class=muted>{{.Then}}</td><td class=nowrap><span class=pill data-state="{{.Status}}">{{.StatusLabel}}</span></td></tr>{{end}}
-</tbody></table></div>{{else}}<p class="muted small">Not connected to anything yet — it only runs when someone messages it in Slack. <a href="/ui/workflows/new?agent={{.Form.Name}}">Add a workflow</a>.</p>{{end}}
+</tbody></table></div>{{else if .PrivateCount}}<p class="muted small">Not connected to anything yet, so it never runs — an agent with a private secret doesn't take Slack messages.{{if .IsOwner}} <a href="/ui/workflows/new?agent={{.Form.Name}}">Add a workflow</a>.{{end}}</p>
+{{else}}<p class="muted small">Not connected to anything yet — it only runs when someone messages it in Slack. <a href="/ui/workflows/new?agent={{.Form.Name}}">Add a workflow</a>.</p>{{end}}
 
 <div class=section-head><h2>Recent runs</h2></div>
 {{template "runs" .Runs}}
@@ -324,6 +372,8 @@ func (s *Server) agentUpdate(w http.ResponseWriter, r *http.Request) {
 	d.CanManage, d.Form = true, f
 	d.Form.Edit = true
 	d.Form.CustomImage = a.Spec.Image
+	d.Owner = ownerLabel(r, a.Annotations[annCreatedBy])
+	s.privateSecretState(r, &a, &d)
 	fail := func(msg string) {
 		d.Error = msg
 		s.renderAgentForm(w, r, http.StatusBadRequest, d)
@@ -358,7 +408,19 @@ func (s *Server) agentUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.saveAgentPrompt(r, f.Name, f.Prompt, "agent.updated")
-	redirectNotice(w, r, "/ui/agents/edit?name="+f.Name, "Saved. Changes apply from the next run.")
+	notice := "Saved. Changes apply from the next run."
+	if s.AgentSecrets != nil && d.PrivateCount > 0 {
+		// The creator saving is them confirming the agent as it now stands (a
+		// no-op for anyone else, whose change leaves the private secrets locked).
+		if err := s.AgentSecrets.Confirm(r.Context(), &a, principal(r)); err != nil {
+			fail("saved, but confirming the private secrets failed: " + err.Error())
+			return
+		}
+		if !d.IsOwner && s.AgentSecrets.LockReason(r.Context(), &a) != "" {
+			notice = "Saved. The agent's private secrets are now locked, and its runs wait, until " + d.Owner + " reviews your change."
+		}
+	}
+	redirectNotice(w, r, "/ui/agents/edit?name="+f.Name, notice)
 }
 
 func (s *Server) uiDeleteAgent(w http.ResponseWriter, r *http.Request) {
@@ -385,6 +447,11 @@ func (s *Server) uiDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return tx.AppendAudit(store.AuditEvent{Type: "agent.deleted", Actor: streamsActor(r),
 			Detail: map[string]any{"agent": agentsNS + "/" + name}})
 	})
+	// Its private secrets go with it, so a later agent of the same name can't
+	// inherit them (the agent-UID binding refuses that too).
+	if s.AgentSecrets != nil {
+		_ = s.AgentSecrets.DeleteAll(r.Context(), agentsNS, name, streamsActor(r))
+	}
 	redirectNotice(w, r, "/ui/agents", "Deleted "+name+".")
 }
 

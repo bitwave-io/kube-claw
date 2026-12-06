@@ -21,6 +21,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
+	"github.com/traego/kube-claw/internal/agentsecrets"
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/secrets"
 	"github.com/traego/kube-claw/internal/store"
@@ -37,6 +38,10 @@ type Engine struct {
 	Interval        time.Duration
 	Notifier        *slackrouter.Notifier // posts approval requests to Slack (nil if no bot token)
 	AnthropicSecret string                // K8s secret (key "api-key") injected into run pods for the agent loop
+	// AgentSecrets gates runs of agents that hold a private secret (DESIGN.md
+	// §29): only their owner's workflows may run them, and only while the agent
+	// still matches what the owner confirmed. nil = no private secrets.
+	AgentSecrets *agentsecrets.Service
 	// MissingJobGrace is how long a Running run may have a missing Job before it's
 	// treated as Failed. A Job is deleted by its TTL shortly after it finishes, so
 	// a brief absence is normal (output may still be arriving); a prolonged one
@@ -206,6 +211,21 @@ func (e *Engine) evaluate(ctx context.Context, run store.Run) {
 		e.failRun(ctx, run.ID, "agent "+run.AgentNamespace+"/"+run.AgentName+" is disabled", lg)
 		return
 	}
+	// An agent holding a private secret runs only for its owner's workflows, and
+	// only while it still matches what the owner confirmed (DESIGN.md §29).
+	privateLock := ""
+	if e.AgentSecrets != nil {
+		_, v, err := e.AgentSecrets.Judge(ctx, &agent, run)
+		if err != nil {
+			lg.Error(err, "evaluate private secrets")
+			return
+		}
+		if v.Denied != "" {
+			e.failRun(ctx, run.ID, v.Denied, lg)
+			return
+		}
+		privateLock = v.Locked
+	}
 	digest := agent.Status.SelectedImageDigest
 	specHash := agent.Status.AgentSpecHash
 
@@ -222,15 +242,23 @@ func (e *Engine) evaluate(ctx context.Context, run store.Run) {
 		}
 	}
 
-	if !ready {
+	// A locked private secret holds the run like a missing grant does: it waits
+	// (Blocked) for a person — here the owner re-confirming the agent — and
+	// times out with the other blocked runs. Waiting rather than failing also
+	// rides out the moment between an owner's save and this reader seeing it.
+	if !ready || privateLock != "" {
 		if run.Phase != "Blocked" {
+			detail := map[string]any{}
+			if privateLock != "" {
+				detail["reason"] = "private secret locked: " + privateLock + " — its creator must review and save the agent"
+			}
 			_ = e.Store.Tx(ctx, func(tx store.Tx) error {
 				if err := tx.MarkRunBlocked(run.ID); err != nil {
 					return err
 				}
-				return tx.AppendAudit(store.AuditEvent{Type: "agentrun.blocked", RunID: run.ID, Actor: "runengine"})
+				return tx.AppendAudit(store.AuditEvent{Type: "agentrun.blocked", RunID: run.ID, Actor: "runengine", Detail: detail})
 			})
-			lg.Info("run blocked on secret approval")
+			lg.Info("run blocked", "awaitingGrant", !ready, "privateSecretLock", privateLock)
 		}
 		return
 	}
@@ -263,42 +291,25 @@ func (e *Engine) sessionPodActive(ctx context.Context, ns, sessionID string) boo
 // resolveImage picks the image for a run's Job from the (router-selected) agent:
 // its registered baseImageRef, then its inline image, then the global fallback.
 func (e *Engine) resolveImage(ctx context.Context, run store.Run, agent *clawv1alpha1.Agent) string {
-	if agent.Spec.BaseImageRef != "" {
-		var img string
-		_ = e.Store.Tx(ctx, func(tx store.Tx) error {
-			if b, err := tx.GetBaseImage(agent.Spec.BaseImageRef); err == nil {
-				img = b.Image
-			}
-			return nil
-		})
-		if img != "" {
-			return img
-		}
-	}
-	if agent.Spec.Image != "" {
-		return agent.Spec.Image
-	}
-	return e.RunnerImage
+	img := e.RunnerImage
+	_ = e.Store.Tx(ctx, func(tx store.Tx) error {
+		img = agentsecrets.EffectiveImage(tx, agent, e.RunnerImage)
+		return nil
+	})
+	return img
 }
 
 // resolvePrompt picks the agent's system prompt: the editable DB prompt wins,
 // falling back to the Agent CRD's seed prompt. Resolved at launch so UI edits
-// take effect on the next run.
+// take effect on the next run. Shared with the private-secret seal, which must
+// cover exactly the prompt a run gets.
 func (e *Engine) resolvePrompt(ctx context.Context, agent *clawv1alpha1.Agent) string {
 	var content string
 	_ = e.Store.Tx(ctx, func(tx store.Tx) error {
-		if p, err := tx.GetPrompt(agent.Namespace, agent.Name); err == nil {
-			content = p.Content
-		}
+		content = agentsecrets.EffectivePrompt(tx, agent)
 		return nil
 	})
-	if content != "" {
-		return content
-	}
-	if agent.Spec.Model != nil {
-		return agent.Spec.Model.SystemPrompt
-	}
-	return ""
+	return content
 }
 
 // resolveModel returns the agent's model override ("" = runner default).

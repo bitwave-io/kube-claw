@@ -45,6 +45,9 @@ type Tx interface {
 	AppendAudit(ev AuditEvent) error
 	// ListAudit returns the most recent audit rows, newest first (for the UI).
 	ListAudit(limit int) ([]AuditRecord, error)
+	// ListAuditByType returns the most recent audit rows of one type, newest
+	// first (e.g. to mark the runs whose output had a secret removed).
+	ListAuditByType(typ string, limit int) ([]AuditRecord, error)
 
 	// CreateRun inserts a new run.
 	CreateRun(r Run) error
@@ -100,6 +103,34 @@ type Tx interface {
 	// secret id and the linked run id (if any). Returns ErrNotFound for unknown,
 	// ErrTokenUsed for already consumed, ErrTokenExpired for expired.
 	ConsumeIntakeToken(tokenHash string) (secretID, runID string, err error)
+
+	// --- agent-private secrets (DESIGN.md §29) ---
+	//
+	// A private secret belongs to exactly one agent and lives in its own table:
+	// ListSecrets/GetSecret (the shared catalog) never return one, so nothing
+	// built on the catalog — the agent's "available secrets" list, request_secret,
+	// the builder's checklist, the Secrets page — can surface or grant it.
+
+	// SetAgentSecret creates or replaces a private secret by id (all columns).
+	SetAgentSecret(s AgentSecret) error
+	// GetAgentSecret returns one agent's private secret by name, or ErrNotFound.
+	GetAgentSecret(ns, agent, name string) (AgentSecret, error)
+	// ListAgentSecrets returns an agent's private secrets by name. agent == ""
+	// lists every agent's in the namespace (to tell which agents hold one);
+	// ns == "" as well lists every namespace's (the output scanner).
+	ListAgentSecrets(ns, agent string) ([]AgentSecret, error)
+	// DeleteAgentSecret removes one private secret by id.
+	DeleteAgentSecret(id string) error
+	// DeleteAgentSecrets removes all of an agent's private secrets (agent
+	// deleted). Returns how many were removed.
+	DeleteAgentSecrets(ns, agent string) (int, error)
+	// SealAgentSecrets records what the owner last confirmed (seal + image) on
+	// all of an agent's private secrets.
+	SealAgentSecrets(ns, agent, seal, image string) error
+	// RetargetAgentSecretImages moves seals from one image ref to another. Only
+	// the controller's own boot-time image seeding calls this (a release moved
+	// a built-in image); it is never reachable from the console or API.
+	RetargetAgentSecretImages(oldImage, newImage string) (int, error)
 
 	// --- grants & requests (Phase 4) ---
 
@@ -546,6 +577,30 @@ type Output struct {
 	Kind      string `json:"kind"`    // e.g. "text", "slackMessage"
 	Content   string `json:"content"` // never secret material
 	CreatedAt string `json:"createdAt"`
+}
+
+// AgentSecret is a secret that belongs to one agent and nobody else
+// (DESIGN.md §29). It is not part of the shared catalog: there are no granters,
+// requests or grants, so no approval — break-glass included — can hand it to
+// another agent. The value is AEAD-encrypted with the row's identity as
+// associated data, so a row re-pointed at another agent fails to decrypt.
+//
+// Seal + Image record the agent the owner last confirmed (spec, instructions,
+// container image). The value is only delivered while the live agent still
+// matches them: a change made by anyone else locks it until the owner reviews.
+type AgentSecret struct {
+	ID             string `json:"id"`
+	AgentNamespace string `json:"agentNamespace"`
+	AgentName      string `json:"agentName"`
+	AgentUID       string `json:"-"` // the Agent object's UID (a re-created agent doesn't inherit)
+	Name           string `json:"name"`
+	Description    string `json:"description,omitempty"` // usage context for the agent (never the value)
+	Owner          string `json:"owner"`                 // console principal who set it
+	Ciphertext     []byte `json:"-"`
+	Seal           string `json:"-"`
+	Image          string `json:"-"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
 }
 
 // Secret is secret metadata (the value lives in SecretVersion, encrypted).

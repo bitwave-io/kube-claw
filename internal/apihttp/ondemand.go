@@ -185,6 +185,8 @@ func (s *Server) requestSecret(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid secret name")
 		return
 	}
+	// The description and reason are shown to people (DMs, the approvals page).
+	s.maskOutgoing(r.Context(), runID, "access request", &req.Description, &req.Reason)
 	var run store.Run
 	if err := s.Store.Tx(r.Context(), func(tx store.Tx) error {
 		got, e := tx.GetRun(runID)

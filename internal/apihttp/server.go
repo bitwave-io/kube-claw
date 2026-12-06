@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,6 +30,7 @@ import (
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
 	"github.com/traego/kube-claw/internal/accounts"
+	"github.com/traego/kube-claw/internal/agentsecrets"
 	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
 	"github.com/traego/kube-claw/internal/artifacts"
@@ -38,6 +40,7 @@ import (
 	"github.com/traego/kube-claw/internal/oidcissuer"
 	slackrouter "github.com/traego/kube-claw/internal/router/slack"
 	"github.com/traego/kube-claw/internal/secrets"
+	"github.com/traego/kube-claw/internal/secretscan"
 	"github.com/traego/kube-claw/internal/store"
 	"github.com/traego/kube-claw/internal/streams"
 )
@@ -83,6 +86,15 @@ type Server struct {
 	// router can't place). It can't be disabled — that would silently drop those
 	// messages. Empty = no guard.
 	DefaultAgent string
+	// AgentSecrets is the agent-private secret authority (DESIGN.md §29): one
+	// agent's own credentials, outside the shared catalog. nil = feature off.
+	AgentSecrets *agentsecrets.Service
+	// Leaks checks everything agents send out for secrets and masks them
+	// (DESIGN.md §8.4). nil = no masking.
+	Leaks *secretscan.Scanner
+	// leakTold remembers which runs the management channel has already been
+	// told about (one Slack message per run, however many outputs it masks).
+	leakTold sync.Map
 }
 
 // NeedLeaderElection lets the API run on every replica (false = not gated).
@@ -323,6 +335,8 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /ui/agents/update", s.agentUpdate)
 	mux.HandleFunc("POST /ui/agents/delete", s.uiDeleteAgent)
 	mux.HandleFunc("POST /ui/agents/enabled", s.uiSetAgentEnabled)
+	mux.HandleFunc("POST /ui/agents/secret", s.uiSetAgentSecret)
+	mux.HandleFunc("POST /ui/agents/secret/delete", s.uiDeleteAgentSecret)
 	mux.HandleFunc("GET /ui/workflows", s.workflowsPage)
 	mux.HandleFunc("GET /ui/workflows/new", s.workflowNewPage)
 	mux.HandleFunc("POST /ui/workflows/create", s.uiCreateWorkflow)
@@ -517,8 +531,10 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		AgentName:      req.Agent,
 		Phase:          "Pending",
 		Input:          mustJSON(map[string]string{"text": req.Input}),
-		Source:         mustJSON(map[string]string{"trigger": "cli"}),
-		CreatedAt:      store.NowRFC3339(),
+		// "by" lets an agent that holds a private secret tell its creator's own
+		// API call from anyone else's (DESIGN.md §29).
+		Source:    mustJSON(map[string]string{"trigger": "cli", "by": principal(r)}),
+		CreatedAt: store.NowRFC3339(),
 	}
 	if err := s.Store.Tx(r.Context(), func(tx store.Tx) error {
 		if err := tx.CreateRun(run); err != nil {
@@ -613,6 +629,7 @@ func (s *Server) postProgress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "text required")
 		return
 	}
+	s.maskOutgoing(r.Context(), id, "progress update", &req.Text)
 	var run store.Run
 	err := s.Store.Tx(r.Context(), func(tx store.Tx) error {
 		got, e := tx.GetRun(id)
@@ -664,6 +681,7 @@ func (s *Server) postOutput(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "" {
 		req.Kind = "text"
 	}
+	s.maskOutgoing(r.Context(), id, "reply", &req.Content)
 	var run store.Run
 	alreadyDone := false
 	err := s.Store.Tx(r.Context(), func(tx store.Tx) error {
@@ -829,6 +847,7 @@ func (s *Server) publishArtifact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	s.maskOutgoing(r.Context(), id, "document", &req.Title, &req.Content)
 	var ttl time.Duration
 	if req.TTL != "" {
 		d, err := time.ParseDuration(req.TTL)
@@ -930,6 +949,7 @@ func (s *Server) agentRegisterSecret(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name required")
 		return
 	}
+	s.maskOutgoing(r.Context(), id, "secret description", &req.Description)
 	var run store.Run
 	if err := s.Store.Tx(r.Context(), func(tx store.Tx) error {
 		got, e := tx.GetRun(id)

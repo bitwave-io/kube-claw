@@ -47,6 +47,28 @@ func (s *Server) claimNextTurn(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	// A warm pod of an agent that holds a private secret already has the value
+	// on its tmpfs, so a follow-up turn gets the same check a new run does: the
+	// trigger must be the owner's and the agent must still match what the owner
+	// confirmed (DESIGN.md §29). Otherwise the turn is refused, not served.
+	if _, _, v, verr := s.privateVerdict(r.Context(), run); verr != nil || !v.OK() {
+		reason := v.Denied
+		if reason == "" && v.Locked != "" {
+			reason = "private secret locked: " + v.Locked
+		}
+		if verr != nil {
+			reason = "private secret check failed"
+		}
+		_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
+			if e := tx.MarkRunFailed(run.ID); e != nil {
+				return e
+			}
+			return tx.AppendAudit(store.AuditEvent{Type: "agentrun.failed", RunID: run.ID, Actor: "apihttp",
+				Detail: map[string]any{"reason": reason}})
+		})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	// A warm pod's access token is bound to the run it logged in for; every later
 	// turn is a DIFFERENT run, so run-scoped calls (request_secret, outputs) would
 	// 401 with the login-run token. Hand back a fresh token scoped to THIS run so

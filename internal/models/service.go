@@ -20,6 +20,10 @@ import (
 // to this use so a models-table blob can't be replayed elsewhere.
 const keyAD = "claw-model-api-key"
 
+// APIKeyAD is keyAD for the one other reader of these ciphertexts: the output
+// scanner, which checks agent output for model and provider keys.
+const APIKeyAD = keyAD
+
 // Service owns the registry. Cipher is the same AEAD primitive the secret
 // authority uses (Tink keyset on the data volume).
 type Service struct {

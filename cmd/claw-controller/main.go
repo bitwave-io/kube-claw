@@ -29,6 +29,7 @@ import (
 
 	clawv1alpha1 "github.com/traego/kube-claw/api/v1alpha1"
 	"github.com/traego/kube-claw/internal/accounts"
+	"github.com/traego/kube-claw/internal/agentsecrets"
 	"github.com/traego/kube-claw/internal/apihttp"
 	"github.com/traego/kube-claw/internal/apihttp/adminauth"
 	"github.com/traego/kube-claw/internal/approvals"
@@ -42,6 +43,7 @@ import (
 	"github.com/traego/kube-claw/internal/runengine"
 	"github.com/traego/kube-claw/internal/scheduler"
 	"github.com/traego/kube-claw/internal/secrets"
+	"github.com/traego/kube-claw/internal/secretscan"
 	"github.com/traego/kube-claw/internal/store"
 	"github.com/traego/kube-claw/internal/store/sqlite"
 	"github.com/traego/kube-claw/internal/streams"
@@ -139,6 +141,15 @@ func main() {
 	}
 	secSvc := &secrets.Service{Store: st, Cipher: cipher}
 	modelSvc := &models.Service{Store: st, Cipher: cipher}
+	// Agent-private secrets (DESIGN.md §29): one agent's own credentials, kept
+	// out of the shared catalog and sealed to the agent its creator confirmed.
+	agentSecSvc := &agentsecrets.Service{Store: st, Cipher: cipher, RunnerImage: runnerImage}
+	// A release moves the runner image; carry seals along so an upgrade doesn't
+	// lock every private secret. Deployment-driven, never console-driven.
+	if err := agentSecSvc.TrackRunnerImage(context.Background()); err != nil {
+		log.Error(err, "unable to track the runner image for private secrets")
+		os.Exit(1)
+	}
 
 	// Agent identity: K8s SA TokenReview verifier + claw session-token signer.
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
@@ -180,7 +191,9 @@ func main() {
 			if err := reader.List(ctx, &list, client.InNamespace("claw-agents")); err != nil {
 				return nil
 			}
-			return routableAgents(list.Items)
+			// An agent that holds a private secret never answers in Slack (anyone
+			// there could ask it for the value), so the classifier isn't offered it.
+			return routableAgents(list.Items, agentSecSvc.Holders(ctx, "claw-agents"))
 		}
 		// LLM agent router: with an Anthropic key, classify each new request and
 		// pick the best-fit agent (which carries its own image + prompt).
@@ -280,6 +293,8 @@ func main() {
 		Streams:               streamsSvc,
 		DefaultAgent:          defaultAgent,
 		OIDC:                  oidcIss,
+		AgentSecrets:          agentSecSvc,
+		Leaks:                 &secretscan.Scanner{Store: st, Cipher: cipher, AgentSecrets: agentSecSvc},
 	}
 	// Agent-facing listener (runner callbacks; uncached reader so /v1/agents works
 	// without waiting on caches).
@@ -332,6 +347,7 @@ func main() {
 		Interval:        2 * time.Second,
 		Notifier:        slackNotifier,
 		AnthropicSecret: anthropicSecret,
+		AgentSecrets:    agentSecSvc,
 	}); err != nil {
 		log.Error(err, "unable to add run engine")
 		os.Exit(1)
@@ -399,12 +415,14 @@ func main() {
 
 // routableAgents turns the agent CRDs into the router's choices: each enabled
 // agent with a "what it does" description (its seed prompt, truncated). A
-// disabled agent is left out, so the classifier never routes a request to it.
-func routableAgents(items []clawv1alpha1.Agent) []slackrouter.AgentChoice {
+// disabled agent is left out, so the classifier never routes a request to it —
+// and so is one that holds a private secret (private: agent name → count),
+// which only its creator's workflows may run.
+func routableAgents(items []clawv1alpha1.Agent, private map[string]int) []slackrouter.AgentChoice {
 	out := make([]slackrouter.AgentChoice, 0, len(items))
 	for i := range items {
 		a := &items[i]
-		if a.IsDisabled() {
+		if a.IsDisabled() || private[a.Name] > 0 {
 			continue
 		}
 		desc := a.Name
@@ -587,6 +605,15 @@ func seedCloudBaseImages(ctx context.Context, st store.Store, runnerImage, overr
 			continue
 		}
 		if err := st.Tx(ctx, func(tx store.Tx) error {
+			// A release moves a built-in image to its new tag. Carry private-secret
+			// seals from the old ref to the new one, or every upgrade would lock
+			// them (DESIGN.md §29). This runs from the controller's own flags at
+			// boot; re-pointing a toolbox from the console never reaches here.
+			if prev, err := tx.GetBaseImage(def.name); err == nil {
+				if _, err := tx.RetargetAgentSecretImages(prev.Image, img); err != nil {
+					return err
+				}
+			}
 			return tx.CreateBaseImage(store.BaseImage{Name: def.name, Image: img, Description: def.desc})
 		}); err != nil {
 			return fmt.Errorf("register base image %q: %w", def.name, err)
