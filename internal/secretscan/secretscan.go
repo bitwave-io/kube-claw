@@ -259,4 +259,7 @@ var patterns = []struct {
 	{"Slack token", regexp.MustCompile(`\bxox[abeoprs]-[A-Za-z0-9-]{20,}|\bxapp-\d-[A-Za-z0-9-]{20,}`)},
 	{"Google API key", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	{"Stripe secret key", regexp.MustCompile(`\b[sr]k_live_[0-9A-Za-z]{24,}`)},
+	// Streams agent tokens (the short-lived one a pod is handed, DESIGN.md
+	// §30.5), application keys, client secrets and runtime connect codes.
+	{"Streams credential", regexp.MustCompile(`\bstr_(?:agt|app|client|rtcode)_[A-Za-z0-9_-]{20,}`)},
 }

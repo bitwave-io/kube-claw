@@ -249,6 +249,10 @@ type workflowNewData struct {
 	IsAdmin      bool
 	StreamsCloud string
 	Streams      []streams.Stream
+	// Connected: the install has a Streams connection, so a queue workflow
+	// needs no pasted credential (ConnectedTo names the runtime).
+	Connected   bool
+	ConnectedTo string
 }
 
 // Weekdays are the weekly-schedule day choices, Monday first.
@@ -277,6 +281,14 @@ func (s *Server) workflowNewPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderWorkflowNew(w http.ResponseWriter, r *http.Request, code int, d workflowNewData) {
+	if rt := s.runtime(); rt != nil && d.Kind.Key == "queue" {
+		if st, err := rt.Status(r.Context()); err == nil && st.Connected {
+			d.Connected, d.ConnectedTo = true, st.RuntimeName
+			if d.ConnectedTo == "" {
+				d.ConnectedTo = st.BaseURL
+			}
+		}
+	}
 	title := "New workflow"
 	if d.Kind.Key != "" {
 		title = "New workflow · " + d.Kind.Label
@@ -335,20 +347,24 @@ Copy these now — the key and signing secret are never shown again.</div></div>
 </div>
 {{else if eq .Kind.Key "queue"}}
 {{if .StreamsOff}}<div class="callout callout-bad">{{icon "alert"}}<div class=callout-body>This controller runs without the Streams dispatcher, so queue workflows can't be created.</div></div>{{end}}
-<div class=callout>{{icon "info"}}<div class=callout-body><div class=callout-title>Connect a Streams agent</div>
+{{if .Connected}}<div class="callout callout-ok">{{icon "check"}}<div class=callout-body><div class=callout-title>Connected to Streams: {{.ConnectedTo}}</div>
+No credential needed. The agent you pick below works the queue as itself. In Streams, open your stream's <b>settings → Agent access</b> and add that agent, then find its streams here.</div></div>
+{{else}}<div class=callout>{{icon "info"}}<div class=callout-body><div class=callout-title>Connect a Streams agent</div>
 In Streams, open <b>Agents</b>, pick (or create) the agent that should do this work and create a credential for it.
-Then open your stream's <b>settings → Agent access</b> and add that agent. The agent's <b>kube-claw</b> tab in Streams walks through it.</div></div>
+Then open your stream's <b>settings → Agent access</b> and add that agent. The agent's <b>kube-claw</b> tab in Streams walks through it.</div></div>{{end}}
 <div class=form-grid>
+{{if .Connected}}<details class="disclosure span-2"><summary>Use a pasted credential instead</summary><div class="disclosure-body form-grid">{{end}}
 <div class=field><label for=wf-cid>Client ID</label><input id=wf-cid name=clientId class=mono autocomplete=off value="{{index .Form "clientId"}}" placeholder="ac_…">
 <div class=help>Leave blank if you're pasting a fixed agent token.</div></div>
-<div class=field><label for=wf-sec>Client secret or agent token</label><input id=wf-sec name=secret type=password required class=mono autocomplete=new-password>
+<div class=field><label for=wf-sec>Client secret or agent token</label><input id=wf-sec name=secret type="password"{{if not .Connected}} required{{end}} class=mono autocomplete=new-password>
 <div class=help>Checked against Streams, then stored encrypted.</div></div>
+{{if .Connected}}</div></details>{{end}}
 <div class="field span-2"><label for=wf-stream>Stream</label>
 <div class=input-row><select id=wf-stream name=streamId>
 {{if .Streams}}{{range .Streams}}<option value="{{.ID}}"{{if eq .ID (index $.D.Form "streamId")}} selected{{end}}>{{.Name}}</option>{{end}}
 {{else}}<option value="">The agent's stream (if it can see just one)</option>{{end}}</select>
 <button type=button class=btn-secondary data-streams-lookup=wf-stream-status>{{icon "search"}}Find streams</button></div>
-<div class=help id=wf-stream-status aria-live=polite>{{if .Streams}}Choose which stream this workflow works.{{else}}Paste the credential, then find the streams this agent can work.{{end}}</div></div>
+<div class=help id=wf-stream-status aria-live=polite>{{if .Streams}}Choose which stream this workflow works.{{else if .Connected}}Pick the agent below, then find the streams it can work.{{else}}Paste the credential, then find the streams this agent can work.{{end}}</div></div>
 {{if .IsAdmin}}<details class="disclosure span-2"{{if index .Form "baseUrl"}} open{{end}}><summary>Self-hosted Streams?</summary><div class=disclosure-body>
 <div class=field><label for=wf-url>Streams URL</label><input id=wf-url name=baseUrl class=mono value="{{index .Form "baseUrl"}}" placeholder="{{.StreamsCloud}}">
 <div class=help>Leave blank for Streams cloud. Only admins can change this.</div></div></div></details>{{end}}
@@ -419,7 +435,11 @@ func (s *Server) uiCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		var choose *streams.ChooseStreamError
 		if errors.As(err, &choose) {
 			d.Streams = choose.Streams
-			d.Error += ". Paste the secret again and choose the stream."
+			if r.PostForm.Get("secret") == "" {
+				d.Error += ". Choose the stream."
+			} else {
+				d.Error += ". Paste the secret again and choose the stream."
+			}
 		}
 		s.renderWorkflowNew(w, r, http.StatusBadRequest, d)
 	}
@@ -501,6 +521,10 @@ func (s *Server) uiCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 			fail(err)
 			return
 		}
+		if strings.TrimSpace(r.PostForm.Get("secret")) == "" && !s.mayActAsAgent(r, agent) {
+			fail(errActAsAgent)
+			return
+		}
 		in := streams.BindingInput{Name: form["name"], BaseURL: baseURL, StreamID: form["streamId"],
 			ClientID: form["clientId"], Secret: r.PostForm.Get("secret"),
 			AgentNamespace: "claw-agents", AgentName: agent, Instructions: r.PostForm.Get("instructions"),
@@ -557,6 +581,28 @@ func streamsBaseFor(r *http.Request, raw string) (string, error) {
 	return raw, nil
 }
 
+// errActAsAgent: a member tried to use the Streams connection as an agent
+// they do not manage.
+var errActAsAgent = errors.New("only an admin or the agent's creator can connect this agent to Streams without a credential")
+
+// mayActAsAgent reports whether the requester may use the install's Streams
+// connection as this agent. A pasted credential proves access by itself; the
+// connection can act as ANY synced agent, so it is limited to people who
+// manage that agent.
+func (s *Server) mayActAsAgent(r *http.Request, agent string) bool {
+	if isAdminReq(r) {
+		return true
+	}
+	if s.Reader == nil {
+		return false
+	}
+	var a clawv1alpha1.Agent
+	if err := s.Reader.Get(r.Context(), client.ObjectKey{Namespace: agentsNS, Name: agent}, &a); err != nil {
+		return false
+	}
+	return canManage(r, a.Annotations[annCreatedBy])
+}
+
 // uiStreamsLookup lists the streams a pasted agent credential can work, so the
 // queue form offers a picker instead of asking for ids. JSON in the page's
 // fetch; the credential is used for this one call and not stored.
@@ -572,7 +618,23 @@ func (s *Server) uiStreamsLookup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	all, err := s.Streams.DiscoverStreams(r.Context(), base, r.PostForm.Get("clientId"), r.PostForm.Get("secret"))
+	var all []streams.Stream
+	if strings.TrimSpace(r.PostForm.Get("secret")) == "" && s.runtime() != nil && s.runtime().Connected(r.Context()) {
+		// No pasted credential: list what the chosen agent can work through
+		// the install's Streams connection.
+		agent := strings.TrimSpace(r.PostForm.Get("agent"))
+		if agent == "" || !s.agentExists(r, agentsNS, agent) {
+			writeErr(w, http.StatusBadRequest, "pick the agent first")
+			return
+		}
+		if !s.mayActAsAgent(r, agent) {
+			writeErr(w, http.StatusForbidden, errActAsAgent.Error())
+			return
+		}
+		all, err = s.Streams.DiscoverStreamsForAgent(r.Context(), agentsNS, agent, "")
+	} else {
+		all, err = s.Streams.DiscoverStreams(r.Context(), base, r.PostForm.Get("clientId"), r.PostForm.Get("secret"))
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

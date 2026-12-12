@@ -180,6 +180,9 @@ func (s *Server) agentHandler() http.Handler {
 	// Streams work item callbacks (run-token gated, exact run match).
 	mux.HandleFunc("GET /v1/runs/{id}/task", s.getRunTask)
 	mux.HandleFunc("POST /v1/runs/{id}/task/submit", s.submitTaskResult)
+	// The run's own short-lived Streams agent token (run-token gated, exact
+	// run match; DESIGN.md §30.5).
+	mux.HandleFunc("POST /v1/runs/{id}/streams/token", s.runStreamsToken)
 	// Session (warm-pod) routes.
 	mux.HandleFunc("GET /v1/sessions/{id}/history", s.sessionHistory)
 	mux.HandleFunc("POST /v1/sessions/{id}/claim-next", s.claimNextTurn)
@@ -297,6 +300,13 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("DELETE /v1/streams/bindings/{id}", s.apiDeleteStreamBinding)
 	mux.HandleFunc("POST /v1/streams/bindings/{id}/poll", s.apiPollStreamBinding)
 	mux.HandleFunc("GET /v1/streams/bindings/{id}/tasks", s.apiListStreamTasks)
+	// Streams runtime connection (admin-only: not in memberRoutes).
+	mux.HandleFunc("GET /v1/streams/connection", s.apiStreamsConnection)
+	mux.HandleFunc("POST /v1/streams/connection", s.apiStreamsConnect)
+	mux.HandleFunc("PATCH /v1/streams/connection", s.apiStreamsConnectionSettings)
+	mux.HandleFunc("DELETE /v1/streams/connection", s.apiStreamsDisconnect)
+	mux.HandleFunc("POST /v1/streams/connection/sync", s.apiStreamsSync)
+	mux.HandleFunc("POST /v1/streams/connection/adopt", s.apiStreamsAdopt)
 	// Schedules management.
 	mux.HandleFunc("GET /v1/schedules", s.listSchedules)
 	mux.HandleFunc("POST /v1/schedules", s.createSchedule)
@@ -352,6 +362,15 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /ui/streams/toggle", s.uiToggleStreamBinding)
 	mux.HandleFunc("POST /ui/streams/poll", s.uiPollStreamBinding)
 	mux.HandleFunc("POST /ui/streams/delete", s.uiDeleteStreamBinding)
+	mux.HandleFunc("GET /ui/streams/connection", s.connectionPage)
+	mux.HandleFunc("POST /ui/streams/connection/start", s.uiStreamsConnectStart)
+	mux.HandleFunc("GET /ui/streams/connection/callback", s.uiStreamsConnectCallback)
+	mux.HandleFunc("POST /ui/streams/connection/audience", s.uiStreamsConnectAudience)
+	mux.HandleFunc("POST /ui/streams/connection/sync", s.uiStreamsSync)
+	mux.HandleFunc("POST /ui/streams/connection/disconnect", s.uiStreamsDisconnect)
+	mux.HandleFunc("POST /ui/streams/connection/settings", s.uiStreamsConnectionSettings)
+	mux.HandleFunc("POST /ui/streams/connection/adopt", s.uiStreamsAdopt)
+	mux.HandleFunc("POST /ui/streams/connection/access", s.uiStreamsAgentAccess)
 	return s.withAdmin(mux)
 }
 

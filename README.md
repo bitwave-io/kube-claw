@@ -387,6 +387,56 @@ released for another attempt; after `--max-attempts` (default 3) it's submitted
 with `outcome: "failed"` — add a `failed → manual` outcome override in Streams to
 route those to a human. Design: DESIGN.md §25.
 
+### Connecting the install to Streams (no pasted credentials)
+
+Instead of a credential per queue, an admin can connect the whole install to
+Streams once. Streams then trusts this install's OIDC issuer: no secret is
+shared or stored on either side, the two agent lists stay in sync, and each
+agent gets short-lived Streams tokens for itself. This needs the install's OIDC
+issuer to be configured and reachable by Streams over public HTTPS; without one
+the page says so and pasted credentials keep working.
+
+- **Connect.** Console: **Admin → Streams → Connect to Streams**, then approve
+  in Streams (pick the workspaces and scopes the agents may use). Or register
+  the issuer in Streams (**Settings → Developer → Applications**) and paste the
+  audience it shows:
+
+  ```sh
+  claw streams connect --audience https://app.streams.team/api/agent-runtimes/app_…
+  claw streams status       # connection, approved scopes, every agent's state
+  claw streams sync         # sync now (it also runs every minute)
+  ```
+
+- **Agents sync both ways.** Every kube-claw agent appears in the Streams agent
+  directory (disabled here = suspended there, deleted here = missing there).
+  Agents created in Streams for this runtime show up as adoptable: link one to
+  an existing agent or build a new one from it.
+
+  ```sh
+  claw streams adopt <externalId> --agent helper
+  ```
+
+  Disabling an agent in Streams stops its Streams tokens and queue work here.
+- **Queues without credentials.** **Workflows → New workflow → From a Streams
+  queue** no longer asks for a credential once connected (members can do this
+  for agents they created), or `claw streams create --via-connection --agent
+  mapper`. The agent still needs access to the stream in Streams.
+- **Agents can call Streams as themselves.** Runs of a linked agent get
+  `STREAMS_URL`, `STREAMS_TOKEN`, `STREAMS_WORKSPACE_ID` and `STREAMS_AGENT_ID`
+  in their shell: the agent's own 15-minute token, refreshed automatically,
+  limited to the scopes Streams approved (by default reading and writing chats
+  and reading and enqueueing work, not claiming it). Narrow the scopes or pick
+  the workspace with `claw streams settings --pod-scopes "…" --default-workspace
+  ws_…`; turn it off for one agent with the annotation
+  `claw.run/streams-access: "false"` (or the toggle on the Streams page). Note
+  that with `restrictAgentEgress` on, pods can reach Streams cloud but not a
+  Streams on a private address. Agents on the coding preset (Claude Code)
+  don't get this token yet; queue work bound to them is unaffected.
+- **Disconnect** with `claw streams disconnect`, then revoke the runtime in
+  Streams; the revocation is what ends the trust.
+
+Design and security model: DESIGN.md §30.
+
 ## Admin UI
 
 Served by the controller at **`/ui`** (port `8443`), behind sign-in (local accounts

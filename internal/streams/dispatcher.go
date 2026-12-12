@@ -123,6 +123,11 @@ func (s *Service) tickBinding(ctx context.Context, b store.StreamBinding, lg log
 		s.deferPoll(b, now)
 		return
 	}
+	if err := s.runtimeReady(ctx, b); err != nil {
+		s.recordStatus(ctx, b.ID, err)
+		s.deferPoll(b, now)
+		return
+	}
 	var pollErr error
 	for live < b.MaxConcurrency {
 		key := "kc-claim-" + b.ID + "-" + randHex(8)
@@ -183,6 +188,23 @@ func (s *Service) agentReady(ctx context.Context, b store.StreamBinding) error {
 		return fmt.Errorf("agent %s/%s is disabled — not claiming work", b.AgentNamespace, b.AgentName)
 	}
 	return err
+}
+
+// runtimeReady refuses to claim for a connection-backed binding whose agent
+// may not act in Streams right now (disconnected, not synced, disabled or
+// suspended there). Checked every poll so a Streams-side disable stops
+// claiming at once rather than when the cached token expires.
+func (s *Service) runtimeReady(ctx context.Context, b store.StreamBinding) error {
+	if b.AuthMode != store.StreamAuthRuntime {
+		return nil
+	}
+	if s.Runtime == nil {
+		return ErrNotConnected
+	}
+	if _, _, _, err := s.Runtime.agentAccess(ctx, b.AgentNamespace, b.AgentName, b.WorkspaceID, false); err != nil {
+		return fmt.Errorf("%w — not claiming work", err)
+	}
+	return nil
 }
 
 // FailureStreak is how many consecutive items may end without a result before

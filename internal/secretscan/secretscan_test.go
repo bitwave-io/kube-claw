@@ -158,11 +158,12 @@ func TestKeyFileParts(t *testing.T) {
 func TestMasksCredentialShapes(t *testing.T) {
 	s, ctx := newScanner(t), context.Background()
 	for name, in := range map[string]string{
-		"private key":       "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\n-----END RSA PRIVATE KEY-----",
-		"GitHub token":      "ghp_" + strings.Repeat("a1B2", 9),
-		"Slack token":       "xoxb-" + strings.Repeat("1234567890-", 3) + "abcdefghij",
-		"Anthropic API key": "sk-ant-" + strings.Repeat("x9", 20),
-		"Stripe secret key": "sk_live_" + strings.Repeat("7q", 14),
+		"private key":        "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\n-----END RSA PRIVATE KEY-----",
+		"GitHub token":       "ghp_" + strings.Repeat("a1B2", 9),
+		"Slack token":        "xoxb-" + strings.Repeat("1234567890-", 3) + "abcdefghij",
+		"Anthropic API key":  "sk-ant-" + strings.Repeat("x9", 20),
+		"Stripe secret key":  "sk_live_" + strings.Repeat("7q", 14),
+		"Streams credential": "str_agt_" + strings.Repeat("a1B_-", 8) + "xyz",
 	} {
 		out, found := s.Scan(ctx, "found this: "+in+" — done")
 		if f := find(found, KindPattern, name); f == nil {

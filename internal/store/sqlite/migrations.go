@@ -25,6 +25,8 @@ var additiveColumns = []string{
 	`ALTER TABLE schedules ADD COLUMN created_by TEXT`,
 	`ALTER TABLE channel_configs ADD COLUMN created_by TEXT`,
 	`ALTER TABLE connectors ADD COLUMN created_by TEXT`,
+	// '' = pasted credential; 'runtime' = tokens minted by the Streams connection.
+	`ALTER TABLE stream_bindings ADD COLUMN auth_mode TEXT`,
 }
 
 // migrations is the ordered list of schema statements (DESIGN.md §7). All are
@@ -341,7 +343,55 @@ var migrations = []string{
 		last_error      TEXT,
 		created_at      TEXT NOT NULL,
 		updated_at      TEXT NOT NULL,
-		created_by      TEXT
+		created_by      TEXT,
+		auth_mode       TEXT
+	);`,
+	// The install's federated Streams runtime connection (DESIGN.md §30) — a
+	// single row, and no secret: Streams trusts this install's OIDC issuer.
+	`CREATE TABLE IF NOT EXISTS streams_connection (
+		id                   INTEGER PRIMARY KEY CHECK (id = 1),
+		base_url             TEXT NOT NULL,
+		runtime_id           TEXT NOT NULL,
+		audience             TEXT NOT NULL,
+		runtime_name         TEXT,
+		organization_id      TEXT,
+		issuer               TEXT,
+		control_subject      TEXT,
+		workspaces           TEXT,
+		scopes               TEXT,
+		default_workspace_id TEXT,
+		pod_scopes           TEXT,
+		connected_by         TEXT,
+		connected_at         TEXT NOT NULL,
+		last_sync_at         TEXT,
+		last_error           TEXT,
+		updated_at           TEXT NOT NULL
+	);`,
+	// Pending browser (OAuth) connects: the PKCE verifier, single use.
+	`CREATE TABLE IF NOT EXISTS streams_enrollments (
+		state           TEXT PRIMARY KEY,
+		base_url        TEXT NOT NULL,
+		redirect_uri    TEXT NOT NULL,
+		verifier_cipher BLOB NOT NULL,
+		created_by      TEXT,
+		expires_at      TEXT NOT NULL
+	);`,
+	// Agents of the Streams runtime as last synced, mapped to kube-claw agents.
+	`CREATE TABLE IF NOT EXISTS streams_agent_links (
+		external_id      TEXT PRIMARY KEY,
+		agent_ns         TEXT,
+		agent_name       TEXT,
+		streams_agent_id TEXT,
+		subject          TEXT,
+		origin           TEXT,
+		runtime_state    TEXT,
+		streams_disabled INTEGER NOT NULL DEFAULT 0,
+		name             TEXT,
+		description      TEXT,
+		scope            TEXT,
+		workspace_id     TEXT,
+		last_error       TEXT,
+		synced_at        TEXT
 	);`,
 	// People who signed in via OIDC SSO, keyed by lowercased email, with the
 	// console role an admin gave them (first sign-in gets the default role).
@@ -390,6 +440,7 @@ var migrations = []string{
 		updated_at  TEXT NOT NULL,
 		UNIQUE(agent_ns, agent_name, name)
 	);`,
+	`CREATE INDEX IF NOT EXISTS streams_agent_links_by_agent ON streams_agent_links(agent_ns, agent_name);`,
 
 	`CREATE INDEX IF NOT EXISTS grants_by_agent  ON grants(agent_ns, agent_name);`,
 	`CREATE INDEX IF NOT EXISTS grants_by_secret ON grants(secret_id);`,

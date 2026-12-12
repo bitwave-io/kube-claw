@@ -152,25 +152,42 @@ func NewClient(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.Secret) == "" {
 		return nil, errors.New("streams: a credential is required")
 	}
-	hc := &http.Client{}
-	if cfg.HTTPClient != nil {
-		*hc = *cfg.HTTPClient
-	}
-	hc.Jar = nil
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if hc.Timeout == 0 {
-		hc.Timeout = cfg.Timeout
-		if hc.Timeout == 0 {
-			hc.Timeout = 30 * time.Second
-		}
-	}
-	c := &Client{base: base, http: hc, workspace: cfg.WorkspaceID}
+	c := &Client{base: base, http: hardenedHTTP(cfg.HTTPClient, cfg.Timeout), workspace: cfg.WorkspaceID}
 	if cfg.ClientID == "" {
 		c.tokens = fixedToken(cfg.Secret)
 	} else {
 		c.tokens = &clientCredentials{c: c, id: cfg.ClientID, secret: cfg.Secret}
 	}
 	return c, nil
+}
+
+// newClientWithTokens builds a Client whose bearer tokens come from src (the
+// runtime connection mints them — runtime_tokens.go) instead of a pasted
+// credential.
+func newClientWithTokens(baseURL, workspaceID string, hc *http.Client, src tokenSource) (*Client, error) {
+	base, err := ParseBaseURL(BaseURLOrDefault(baseURL))
+	if err != nil {
+		return nil, err
+	}
+	return &Client{base: base, http: hardenedHTTP(hc, 0), workspace: workspaceID, tokens: src}, nil
+}
+
+// hardenedHTTP copies hc (or starts fresh) with the transport rules every
+// Streams call follows: no cookie jar, no redirects, a request timeout.
+func hardenedHTTP(in *http.Client, timeout time.Duration) *http.Client {
+	hc := &http.Client{}
+	if in != nil {
+		*hc = *in
+	}
+	hc.Jar = nil
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if hc.Timeout == 0 {
+		hc.Timeout = timeout
+		if hc.Timeout == 0 {
+			hc.Timeout = 30 * time.Second
+		}
+	}
+	return hc
 }
 
 // ParseBaseURL accepts a bare origin. HTTPS is required except for loopback
@@ -254,6 +271,9 @@ func (s *clientCredentials) Token(ctx context.Context) (string, error) {
 	s.token, s.expires = out.AccessToken, time.Now().Add(life-margin)
 	return s.token, nil
 }
+
+// invalidator is a tokenSource whose cached token can be dropped after a 401.
+type invalidator interface{ invalidate() }
 
 // invalidate drops a cached access token (after a 401) so the next call
 // re-exchanges instead of reusing a revoked token until its stated expiry.
@@ -426,11 +446,11 @@ func (c *Client) authed(ctx context.Context, method, path string, q url.Values, 
 			req.Header.Set("Content-Type", "application/json")
 		}
 		err = c.send(req, out)
-		// A cached client-credentials token can be revoked/rotated before its
+		// A cached exchanged token can be revoked/rotated before its
 		// stated expiry: re-exchange once. (Safe for writes — a 401 means the
 		// request was rejected before any state change.)
 		var ae *APIError
-		if cc, ok := c.tokens.(*clientCredentials); ok && attempt == 0 && errors.As(err, &ae) && ae.StatusCode == http.StatusUnauthorized {
+		if cc, ok := c.tokens.(invalidator); ok && attempt == 0 && errors.As(err, &ae) && ae.StatusCode == http.StatusUnauthorized {
 			cc.invalidate()
 			continue
 		}
@@ -438,8 +458,12 @@ func (c *Client) authed(ctx context.Context, method, path string, q url.Values, 
 	}
 }
 
-func (c *Client) send(req *http.Request, out any) error {
-	resp, err := c.http.Do(req)
+func (c *Client) send(req *http.Request, out any) error { return sendJSON(c.http, req, out) }
+
+// sendJSON performs one request with a bounded response and decodes a 2xx
+// body into out. Non-2xx responses become *APIError (bodies mostly dropped).
+func sendJSON(hc *http.Client, req *http.Request, out any) error {
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}

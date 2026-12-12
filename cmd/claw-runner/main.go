@@ -69,6 +69,10 @@ func main() {
 	actx, acancel := context.WithTimeout(context.Background(), 15*time.Second)
 	sess.loadAvailableSecrets(actx)
 	acancel()
+	// Tell the agent it can act in Streams as itself, when this run can.
+	sctx, scancel := context.WithTimeout(context.Background(), 15*time.Second)
+	sess.loadStreamsAccess(sctx)
+	scancel()
 	// For a Slack session, let a running turn claim messages that arrive mid-turn
 	// (interrupts): the model sees them immediately instead of after it finishes.
 	sessionID := os.Getenv("CLAW_SESSION_ID")

@@ -383,7 +383,8 @@ calls first.
    most worth catching.
 2. **Credential shapes** nobody registered here: private-key blocks and a short list of
    token formats with distinctive prefixes (GitHub, GitLab, Slack, Anthropic, OpenAI,
-   Google API keys, Stripe live keys). The list is deliberately narrow. Formats that show
+   Google API keys, Stripe live keys, Streams credentials — including the pod's own
+   short-lived Streams token, §30.5). The list is deliberately narrow. Formats that show
    up in ordinary operational output — an AWS access key ID in an IAM listing, a commit
    hash — are left alone, because an agent whose job is infrastructure has to be able to
    talk about them.
@@ -1248,13 +1249,19 @@ The engine launches a Streams run with `CLAW_TRIGGER=streams` and
 `submit_result` posts to `POST /v1/runs/{id}/task/submit` (agent listener,
 exact run-token match). The **controller** decrypts the lease and calls
 `item.submit`; Streams schema errors (`invalid_work`, with the validator message) come back verbatim so the
-agent can fix its output and retry. The pod never sees the Streams credential
-or the lease token. A JSON-encoded string result (`"{\"a\":1}"`) is unwrapped.
+agent can fix its output and retry. The pod never sees the binding's Streams
+credential or the lease token (a pod of an agent linked through the runtime
+connection does hold its own short-lived agent token, see §30.5). A JSON-encoded string result (`"{\"a\":1}"`) is unwrapped.
 
 ### 25.5 Security notes
 
 - Credential + lease token: AEAD at rest, distinct associated data, never in
   run Input/Source/pod env, never serialized, wiped from the row once settled.
+- That covers the queue path only. With a runtime connection (§30) a linked
+  agent's pod is handed that agent's own 15-minute Streams token in its tool
+  environment, so "the pod never sees a Streams credential" is no longer true
+  in general. That token cannot claim or submit queue work by default; §30.5
+  lists what it can do and what bounds it.
 - The task input is untrusted data from whoever can enqueue into the stream; it
   reaches the agent exactly like a Slack message does, inside the same sandbox
   (NetworkPolicy, non-root, secrets gated by grants).
@@ -1590,6 +1597,216 @@ never by a console action, so re-pointing a toolbox from the Images page still l
   channel, not who is talking in it.
 - CLI/API management (`claw agents secret …`); today it is the console only.
 - Env-var delivery; private secrets are files.
+
+## 30. Streams runtime connection (OIDC federation, agent sync, pod credentials)
+
+§25 binds one queue to one agent with a credential someone pasted. This section
+connects the **install** to Streams once, as a *runtime*, with no shared secret:
+Streams trusts this install's OIDC issuer, the agent lists stay in step, and
+every agent gets short-lived Streams tokens for itself. The wire contract is
+Streams' `docs/agent-runtimes.md`; kube-claw implements the client side with the
+standard library only (`internal/streams/runtime.go`, same hardening as §25's
+client: HTTPS-only origins, no redirects, no cookies, bounded responses).
+
+### 30.1 Trust model
+
+- kube-claw is an OIDC issuer. Streams stores the issuer URL an organization
+  admin approved and fetches the public keys from
+  `<issuer>/.well-known/openid-configuration` → `jwks_uri`. **Nothing secret is
+  exchanged or stored on either side**: there is no Streams key, enrollment
+  token, or rotation step in kube-claw. Rotating the issuer's key is the
+  issuer's business; Streams picks the new `kid` up from the JWKS.
+- The connection code depends on one small interface and nothing else:
+
+  ```go
+  type TokenMinter interface {
+      Issuer() string
+      Mint(ctx context.Context, subject, audience string, extra map[string]any, ttl time.Duration) (string, time.Time, error)
+  }
+  ```
+
+  The issuer URL is always taken verbatim from `Issuer()` (it can have a path,
+  e.g. `https://claw.example.com/d/oidc`), never derived from a host or the
+  console URL. With no minter configured every feature here reports "this
+  install has no OIDC issuer configured" and §25's pasted credentials keep
+  working unchanged.
+- Two kinds of subject, both chosen by the controller, never by a caller:
+  `system:controller` for control-plane calls (connect proof, sync), and
+  `agent:<namespace>:<agentName>` for a token exchange. Every token is minted
+  for one call with a 5-minute lifetime and `aud` = the connection's audience
+  (`<Streams origin>/api/agent-runtimes/<runtime ID>`), so a token minted for
+  any other relying party is useless at Streams and vice versa.
+- `Mint` is reachable only inside the controller. Pods never receive an issuer
+  token; they receive the Streams agent token the controller exchanged for.
+- What the trust rests on: whoever can serve keys at the issuer URL can act as
+  this install's agents in Streams, within the workspaces and scopes the Streams
+  admin approved. Streams must be able to reach the issuer URL over public
+  HTTPS. Revoking the runtime in Streams cuts everything off at the next request.
+
+### 30.2 Connecting
+
+Both paths end with the same row: the connection's **audience**.
+
+- **Connect to Streams** (console, Admin → Streams). kube-claw creates a PKCE
+  verifier and a browser binder, shows the issuer it is about to present, and
+  sends the admin to `GET /oauth/runtime/authorize` (`issuer`, `redirect_uri`,
+  `state`, `code_challenge`, `runtime_kind=kube-claw`). The callback checks
+  `state` and `iss`, then redeems the code at `POST /api/agent-runtime/connect`
+  with the verifier and a **proof**: an issuer token with `aud` = the connect
+  endpoint and `nonce` = base64url(SHA-256(code)). Streams verifies it against
+  the approved issuer's keys, which proves this install controls that issuer.
+  - `state` is the SHA-256 of a random value held only in an HttpOnly cookie in
+    the admin's browser, and the pending row is bound to the admin who started
+    it, expires in 10 minutes, and is consumed on first use (success or not).
+    The verifier is AEAD-encrypted at rest.
+  - `redirect_uri` is built from the console's configured address (the
+    `streams.console_url` setting, entered on the connect form, or the origin
+    of the SSO redirect URL), **never** from the request's Host header. It must
+    be HTTPS (or loopback HTTP). Without one the page says so and points at the
+    other path.
+- **From Streams.** An admin registers the issuer in Streams (Settings →
+  Developer → Applications) and pastes the audience Streams shows:
+  `claw streams connect --audience <uri>` or the field on the same page.
+  kube-claw derives the Streams origin from the audience and confirms it with an
+  empty, additive sync before storing anything. This path assumes the runtime's
+  control subject is the default `system:controller`.
+
+Disconnecting is local (connection + links removed, cached tokens dropped) and
+tells the operator to revoke the runtime in Streams, which is what actually
+ends the trust. Reconnecting to the same audience keeps settings and links.
+
+Store: `streams_connection` (singleton: origin, runtime ID, audience, name,
+organization, registered issuer, control subject, allowed workspaces, approved
+scopes, default workspace, pod scopes, sync health; no secret columns),
+`streams_enrollments` (pending browser connects), `streams_agent_links`
+(one row per Streams agent of this runtime).
+
+### 30.3 Agent sync (push up, pull down)
+
+A leader-elected loop in the controller (`RuntimeService`) calls
+`POST /api/agent-runtime/sync` every 60 s and on demand: after an agent is
+created, edited, disabled, enabled or deleted, and from **Sync now** /
+`claw streams sync`. Every sync is `full: true` and is never built from a
+failed Kubernetes listing (a full sync marks what it omits as `missing`).
+
+- **Push.** Each Agent is reported as `externalId` = `<namespace>/<name>`,
+  `subject` = `agent:<namespace>:<name>`, its display name, the first paragraph
+  of its prompt as the description (whitespace collapsed, no control
+  characters, cut on a UTF-8 boundary: name ≤160 bytes, description ≤300 of the
+  2000 allowed), and `disabled` = the local disable switch (§26.3). Disabled →
+  `suspended` in Streams; deleted → `missing`; both stop tokens there.
+- **Pull.** Agents an admin created in Streams and assigned to this runtime
+  arrive as `origin: streams`, `runtimeState: unlinked`. The Streams page lists
+  them as adoptable: link one to an existing agent, or open the agent builder
+  prefilled with its name and description. From then on that agent is reported
+  under the Streams-chosen `externalId`; Streams owns its name and description.
+  Adoption is admin-only.
+- **One subject, one entry.** Streams lets a subject name exactly one agent of
+  the runtime and keeps it on an entry that has gone missing. So (a) adopting
+  for an agent that was already pushed first reports the old entry once more,
+  out of service and with no subject, then reports the adopted one; (b) an
+  agent deleted and created again returns to the entry that holds its subject;
+  (c) a `subject_conflict` is shown on that agent with what to do.
+- **Partial failures are not failed syncs.** Per-agent errors (`agent_limit`,
+  `usage_budget_exhausted`, `subject_conflict`, …) are stored on the agent's row
+  and shown next to it; the sync itself succeeds.
+- **Streams' switch wins.** `disabled: true` from Streams is recorded and shown,
+  and kube-claw stops minting tokens and claiming queue work for that agent. It
+  does not flip the local disable annotation: the agent keeps working Slack,
+  schedules and webhooks, and resumes Streams work when Streams re-enables it.
+- The response also refreshes the connection's name, allowed workspaces and
+  approved scopes, so a change made in Streams takes effect within a minute.
+
+### 30.4 Queue bindings through the connection
+
+A binding (§25.2) may now have **no credential**: `auth_mode = "runtime"`.
+Its token source exchanges an issuer token for the binding's own agent at
+`POST /api/agents/oauth/token` (`grant_type=…jwt-bearer`, scopes
+`work:read work:claim work:submit`), caches the agent token until shortly before
+it expires, and re-exchanges once on a 401. Creating one (console, CLI
+`claw streams create --via-connection`, or the API with no secret) requires the
+agent to be linked and active; the stream picker works the same way. The
+dispatcher re-checks the link before every poll, so a Streams-side disable, a
+revoked runtime or a disconnect stops claiming with a reason on the binding.
+Pasted-credential bindings are untouched, and a binding can be switched either
+way.
+
+Because the connection can act as any linked agent, a **member** may use it only
+for agents they created; admins for any.
+
+### 30.5 Pod credentials
+
+`POST /v1/runs/{id}/streams/token` on the agent listener (exact run-token match,
+like task submit) returns `{token, expiresAt, baseUrl, workspaceId, agentId,
+scopes}` for **the run's own agent**. The controller computes the subject from
+the run's agent, does the exchange, and hands the pod only the resulting
+15-minute `str_agt_…` token. It answers 404, with no detail, when there is no
+connection or issuer, the agent is not linked or not active, either side has it
+disabled, the run is finished, or the agent opted out
+(`claw.run/streams-access: "false"`). Access is re-checked on every call; the
+token is cached per run until under five minutes remain.
+
+- Scopes default to `conversations:read conversations:create messages:write
+  work:read work:enqueue`, always intersected with what Streams approved for the
+  runtime; an admin can narrow them, and a setting outside the approved set is
+  rejected. Claim/submit scopes are not in the default: queue items are leased
+  and submitted by the controller (§25), not by pods.
+- The workspace is the connection's default workspace, which must be chosen
+  when the runtime is allowed more than one (no token until it is).
+- The runner keeps the token in memory, refreshes it when under four minutes
+  remain, and exports `STREAMS_URL`, `STREAMS_TOKEN`, `STREAMS_WORKSPACE_ID` and
+  `STREAMS_AGENT_ID` into the bash tool's environment only. The persona gets one
+  note saying the access exists and what it allows; the token never enters the
+  prompt. A warm pod that moves to another run fetches that run's own token.
+- The token is never written to run Input/Source, logs or the audit log. Each
+  mint is audited as `streams.pod_token_minted` with the run, agent, Streams
+  agent, workspace, scopes, expiry and the Streams `session_id`, which is what
+  ties Streams' attribution back to a run.
+
+**What changed from §25.** §25's promise that the pod never sees a Streams
+credential still holds for the queue path: the binding credential and the lease
+token stay in the controller. It no longer holds in general. A pod of a linked
+agent now holds a Streams token: its own agent's, short-lived, limited to the
+approved scopes, and useless for claiming or submitting queue work by default.
+Code running in the sandbox (including anything a prompt injection gets the
+agent to run) can use that token until it expires. The limits are the scopes,
+the 15-minute lifetime, Streams' own per-agent grants (a runtime connection
+grants no access to any stream or chat by itself), the opt-out annotation, and
+revocation in Streams.
+
+**Egress.** Two network paths matter. Streams must reach the issuer URL from
+the internet to fetch keys. And pods call Streams directly with their token:
+with `restrictAgentEgress` on, pods reach public addresses (Streams cloud
+works) but not private or in-cluster ones, so a self-hosted Streams on a private
+address is unreachable from pods even though the controller can sync with it.
+
+### 30.6 Surface
+
+- Admin API (admin-only; none are on the member allowlist):
+  `GET|POST|PATCH|DELETE /v1/streams/connection`,
+  `POST /v1/streams/connection/sync`, `POST /v1/streams/connection/adopt`.
+- Console: Admin → **Streams** (`/ui/streams/connection`).
+- CLI: `claw streams connect --audience`, `status`, `sync`, `adopt`,
+  `settings --default-workspace --pod-scopes`, `disconnect`,
+  `create --via-connection`.
+- Audit: `streams.connected`, `streams.disconnected`,
+  `streams.connection_settings`, `streams.agent_adopted`, `streams.agent_access`,
+  `streams.pod_token_minted`.
+
+### 30.7 Not built
+
+- Workspace-scoped agents (`workspaceId` at creation): every pushed agent is
+  organization-scoped and uses the connection's default workspace.
+- Un-adopting an agent, and more than one Streams connection per install.
+- A custom control subject on the "From Streams" path.
+- Letting a pod exchange its own issuer token directly (the contract allows it;
+  here only the controller mints).
+- Pod credentials for the coding preset (§27). Claude Code runs its own
+  commands, so there is no per-command environment to refresh, and that image
+  keeps tokens out of the agent's shell (its guard denies reading token files).
+  A harnessed agent is therefore handed no Streams token and is not told it has
+  one; it needs a wrapper in the image, like `glab`/`gh`. Queue work bound to
+  such an agent is unaffected — the controller claims and submits it.
 
 ---
 

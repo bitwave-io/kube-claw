@@ -72,6 +72,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.syncStreamsAgents()
 	writeJSON(w, http.StatusCreated, map[string]string{"name": req.Name, "namespace": req.Namespace, "status": "created"})
 }
 
@@ -134,6 +135,7 @@ func (s *Server) setAgentEnabled(ctx context.Context, a *clawv1alpha1.Agent, ena
 	if err := s.K8s.Patch(ctx, a, client.MergeFrom(base)); err != nil {
 		return err
 	}
+	s.syncStreamsAgents() // Streams learns of the disable (suspended) at once
 	event := "agent.enabled"
 	if !enabled {
 		event = "agent.disabled"

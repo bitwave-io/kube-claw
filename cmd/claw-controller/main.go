@@ -270,6 +270,17 @@ func main() {
 		log.Info("oidc issuer ready", "issuer", oidcIss.URL(), "keys", len(oidcIss.Keys()))
 	}
 
+	// Streams runtime connection (DESIGN.md §30): OIDC federation, agent sync,
+	// and per-agent Streams tokens, signed by the OIDC issuer above. Without an
+	// issuer the connection features report "no OIDC issuer configured" and
+	// pasted-credential bindings keep working.
+	var streamsMinter streams.TokenMinter
+	if oidcIss != nil { // a nil *Issuer must not become a non-nil interface
+		streamsMinter = oidcIss
+	}
+	streamsSvc.Runtime = &streams.RuntimeService{Store: st, Cipher: cipher, K8s: mgr.GetClient(), Minter: streamsMinter,
+		Info: streams.RuntimeInfo{Kind: "kube-claw", Version: version.Get(), URL: uiBaseURL}}
+
 	// The shared Server holds handlers + services for both listeners.
 	apiSrv := &apihttp.Server{
 		Addr:                  apiAddr,
@@ -357,6 +368,12 @@ func main() {
 	// each binding and launches one run per item, up to its concurrency.
 	if err := mgr.Add(streamsSvc); err != nil {
 		log.Error(err, "unable to add streams dispatcher")
+		os.Exit(1)
+	}
+	// Streams runtime sync loop (DESIGN.md §30.4): leader-elected, every 60s
+	// plus on demand. Idle while the install is not connected.
+	if err := mgr.Add(streamsSvc.Runtime); err != nil {
+		log.Error(err, "unable to add streams runtime sync")
 		os.Exit(1)
 	}
 	if err := mgr.Add(&scheduler.Scheduler{Store: st, Interval: 30 * time.Second}); err != nil {
