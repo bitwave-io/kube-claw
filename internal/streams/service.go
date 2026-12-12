@@ -55,6 +55,10 @@ type Service struct {
 	HTTPClient *http.Client
 	// Interval is the dispatcher tick (default 5s).
 	Interval time.Duration
+	// Runtime is the install's Streams connection (optional). With it, a
+	// binding needs no pasted credential: tokens for its agent are minted
+	// through the runtime key (DESIGN.md §30).
+	Runtime *RuntimeService
 
 	now func() time.Time
 
@@ -100,28 +104,78 @@ func (s *Service) dropLock(runID string) {
 
 // client returns the (cached) Streams client for a binding.
 func (s *Service) client(b store.StreamBinding) (*Client, error) {
+	version := b.UpdatedAt
+	if b.AuthMode == store.StreamAuthRuntime {
+		// A connection-backed client is also tied to the connection it was
+		// built for: re-enrolling elsewhere must not reuse it.
+		conn, err := s.runtimeConn(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		version += "|" + conn.Audience
+	}
 	s.mu.Lock()
-	if cc, ok := s.clients[b.ID]; ok && cc.version == b.UpdatedAt {
+	if cc, ok := s.clients[b.ID]; ok && cc.version == version {
 		s.mu.Unlock()
 		return cc.c, nil
 	}
 	s.mu.Unlock()
-	secret, err := s.Cipher.Decrypt(b.SecretCiphertext, []byte(credentialAD))
-	if err != nil {
-		return nil, fmt.Errorf("decrypt streams credential: %w", err)
-	}
-	c, err := NewClient(Config{BaseURL: b.BaseURL, ClientID: b.ClientID, Secret: string(secret),
-		WorkspaceID: b.WorkspaceID, HTTPClient: s.HTTPClient})
-	if err != nil {
-		return nil, err
+	var c *Client
+	if b.AuthMode == store.StreamAuthRuntime {
+		rc, _, err := s.Runtime.AgentClient(context.Background(), b.AgentNamespace, b.AgentName, b.WorkspaceID)
+		if err != nil {
+			return nil, err
+		}
+		c = rc
+	} else {
+		secret, err := s.Cipher.Decrypt(b.SecretCiphertext, []byte(credentialAD))
+		if err != nil {
+			return nil, fmt.Errorf("decrypt streams credential: %w", err)
+		}
+		c, err = NewClient(Config{BaseURL: b.BaseURL, ClientID: b.ClientID, Secret: string(secret),
+			WorkspaceID: b.WorkspaceID, HTTPClient: s.HTTPClient})
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.mu.Lock()
 	if s.clients == nil {
 		s.clients = map[string]cachedClient{}
 	}
-	s.clients[b.ID] = cachedClient{version: b.UpdatedAt, c: c}
+	s.clients[b.ID] = cachedClient{version: version, c: c}
 	s.mu.Unlock()
 	return c, nil
+}
+
+// ErrNeedsCredential: no credential was given and there is no Streams
+// connection to act through.
+var ErrNeedsCredential = errors.New("a credential (client secret or agent token) is required — or connect this install to Streams and leave it blank")
+
+// runtimeConn returns the Streams connection, or ErrNeedsCredential-style
+// guidance when a connection-backed binding has nothing to act through.
+func (s *Service) runtimeConn(ctx context.Context) (store.StreamsConnection, error) {
+	if s.Runtime == nil {
+		return store.StreamsConnection{}, ErrNotConnected
+	}
+	return s.Runtime.connection(ctx)
+}
+
+// runtimeClient verifies a kube-claw agent can act through the connection and
+// returns its client plus the connection origin and the workspace its tokens
+// will target.
+func (s *Service) runtimeClient(ctx context.Context, namespace, name, workspaceID string) (*Client, string, string, error) {
+	if s.Runtime == nil || !s.Runtime.Connected(ctx) {
+		return nil, "", "", ErrNeedsCredential
+	}
+	conn, _, ws, err := s.Runtime.agentAccess(ctx, namespace, name, workspaceID, false)
+	if err != nil {
+		return nil, "", "", err
+	}
+	c, _, err := s.Runtime.AgentClient(ctx, namespace, name, ws)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return c, conn.BaseURL, ws, nil
 }
 
 // BindingInput is the operator-supplied part of a binding.
@@ -190,13 +244,26 @@ func (s *Service) CreateBinding(ctx context.Context, in BindingInput, actor stri
 	if err := normalize(&in); err != nil {
 		return store.StreamBinding{}, err
 	}
-	if in.Secret == "" {
-		return store.StreamBinding{}, errors.New("a credential (client secret or agent token) is required")
-	}
-	c, err := NewClient(Config{BaseURL: in.BaseURL, ClientID: in.ClientID, Secret: in.Secret,
-		WorkspaceID: in.WorkspaceID, HTTPClient: s.HTTPClient})
-	if err != nil {
-		return store.StreamBinding{}, err
+	// No credential → act through the Streams connection as the binding's
+	// own (synced) agent. A pasted credential keeps working exactly as before.
+	viaRuntime := in.Secret == ""
+	var c *Client
+	var ct []byte
+	var err error
+	authMode := ""
+	if viaRuntime {
+		var base, ws string
+		c, base, ws, err = s.runtimeClient(ctx, in.AgentNamespace, in.AgentName, in.WorkspaceID)
+		if err != nil {
+			return store.StreamBinding{}, err
+		}
+		in.BaseURL, in.WorkspaceID, in.ClientID, authMode = base, ws, "", store.StreamAuthRuntime
+	} else {
+		c, err = NewClient(Config{BaseURL: in.BaseURL, ClientID: in.ClientID, Secret: in.Secret,
+			WorkspaceID: in.WorkspaceID, HTTPClient: s.HTTPClient})
+		if err != nil {
+			return store.StreamBinding{}, err
+		}
 	}
 	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -208,15 +275,17 @@ func (s *Service) CreateBinding(ctx context.Context, in BindingInput, actor stri
 	if in.Name == "" {
 		in.Name = stream.Name
 	}
-	ct, err := s.Cipher.Encrypt([]byte(in.Secret), []byte(credentialAD))
-	if err != nil {
-		return store.StreamBinding{}, err
+	if !viaRuntime {
+		ct, err = s.Cipher.Encrypt([]byte(in.Secret), []byte(credentialAD))
+		if err != nil {
+			return store.StreamBinding{}, err
+		}
 	}
 	base, _ := ParseBaseURL(in.BaseURL)
 	b := store.StreamBinding{
 		ID: "sb-" + randHex(8), Name: in.Name, BaseURL: base.String(), StreamID: in.StreamID,
 		StreamName: stream.Name, WorkspaceID: in.WorkspaceID, ClientID: in.ClientID, SecretCiphertext: ct,
-		AgentNamespace: in.AgentNamespace, AgentName: in.AgentName, Instructions: in.Instructions,
+		AuthMode: authMode, AgentNamespace: in.AgentNamespace, AgentName: in.AgentName, Instructions: in.Instructions,
 		MaxConcurrency: in.MaxConcurrency, PollSeconds: in.PollSeconds, MaxAttempts: in.MaxAttempts,
 		TimeoutMinutes: in.TimeoutMinutes, Enabled: in.Enabled == nil || *in.Enabled,
 		CreatedBy: in.CreatedBy,
@@ -227,7 +296,7 @@ func (s *Service) CreateBinding(ctx context.Context, in BindingInput, actor stri
 		}
 		return tx.AppendAudit(store.AuditEvent{Type: "streams.binding_created", Actor: actor,
 			Detail: map[string]any{"binding": b.ID, "name": b.Name, "stream": b.StreamID,
-				"agent": b.AgentNamespace + "/" + b.AgentName}})
+				"agent": b.AgentNamespace + "/" + b.AgentName, "viaConnection": viaRuntime}})
 	})
 	if err != nil {
 		return store.StreamBinding{}, err
@@ -253,6 +322,15 @@ func (e *ChooseStreamError) Error() string {
 
 // friendly turns transport/auth failures into something a person can act on.
 func friendly(err error) error {
+	// Connection-backed clients explain themselves (not connected, agent not
+	// synced, disabled in Streams, …).
+	if errors.Is(err, ErrNoStreamsAccess) || errors.Is(err, ErrNotConnected) || errors.Is(err, ErrNoIssuer) {
+		return err
+	}
+	var re runtimeMintError
+	if errors.As(err, &re) {
+		return err
+	}
 	var ae *APIError
 	if errors.As(err, &ae) && (ae.StatusCode == 401 || ae.StatusCode == 403) {
 		return errors.New("Streams didn't accept this credential — check the client ID and secret (or agent token)")
@@ -309,6 +387,31 @@ func (s *Service) DiscoverStreams(ctx context.Context, baseURL, clientID, secret
 	return all, nil
 }
 
+// DiscoverStreamsForAgent lists the streams a kube-claw agent can work through
+// the Streams connection — the picker when no credential is pasted.
+func (s *Service) DiscoverStreamsForAgent(ctx context.Context, namespace, name, workspaceID string) ([]Stream, error) {
+	if namespace == "" {
+		namespace = "claw-agents"
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil, errors.New("pick the agent first")
+	}
+	c, _, _, err := s.runtimeClient(ctx, namespace, name, strings.TrimSpace(workspaceID))
+	if err != nil {
+		return nil, err
+	}
+	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	all, err := c.ListStreams(vctx)
+	if err != nil {
+		return nil, friendly(err)
+	}
+	if len(all) == 0 {
+		return nil, ErrNoStreams
+	}
+	return all, nil
+}
+
 // BindingPatch is a partial update: nil fields keep their current value.
 type BindingPatch struct {
 	Name           *string `json:"name"`
@@ -325,6 +428,9 @@ type BindingPatch struct {
 	MaxAttempts    *int    `json:"maxAttempts"`
 	TimeoutMinutes *int    `json:"timeoutMinutes"`
 	Enabled        *bool   `json:"enabled"`
+	// UseConnection true drops the binding's pasted credential and acts
+	// through the Streams connection instead.
+	UseConnection *bool `json:"useConnection"`
 }
 
 // UpdateBinding applies a partial update. Changing the credential, origin,
@@ -386,7 +492,29 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 	if err != nil {
 		return cur, err
 	}
-	if rotate || base.String() != cur.BaseURL || in.StreamID != cur.StreamID || in.WorkspaceID != cur.WorkspaceID {
+	// A pasted credential always wins; otherwise the binding stays (or, when
+	// asked, becomes) connection-backed.
+	viaRuntime := !rotate && (cur.AuthMode == store.StreamAuthRuntime || (p.UseConnection != nil && *p.UseConnection))
+	switch {
+	case viaRuntime:
+		agentChanged := in.AgentNamespace != cur.AgentNamespace || in.AgentName != cur.AgentName
+		if cur.AuthMode != store.StreamAuthRuntime || agentChanged || in.StreamID != cur.StreamID || in.WorkspaceID != cur.WorkspaceID {
+			// The connection acts as the binding's agent, so a different agent
+			// is a different identity: re-verify it sees the stream.
+			c, connBase, ws, err := s.runtimeClient(ctx, in.AgentNamespace, in.AgentName, in.WorkspaceID)
+			if err != nil {
+				return cur, err
+			}
+			vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			stream, err := resolveStream(vctx, c, in.StreamID)
+			if err != nil {
+				return cur, err
+			}
+			b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID = connBase, stream.ID, stream.Name, ws
+			b.ClientID, b.SecretCiphertext, b.AuthMode = "", nil, store.StreamAuthRuntime
+		}
+	case rotate || base.String() != cur.BaseURL || in.StreamID != cur.StreamID || in.WorkspaceID != cur.WorkspaceID:
 		secret, clientID := in.Secret, in.ClientID
 		if !rotate {
 			pt, err := s.Cipher.Decrypt(cur.SecretCiphertext, []byte(credentialAD))
@@ -410,7 +538,7 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 			return cur, err
 		}
 		b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID = base.String(), stream.ID, stream.Name, in.WorkspaceID
-		b.ClientID, b.SecretCiphertext = clientID, ct
+		b.ClientID, b.SecretCiphertext, b.AuthMode = clientID, ct, ""
 	}
 	err = s.Store.Tx(ctx, func(tx store.Tx) error {
 		if err := tx.SetStreamBinding(b); err != nil {
@@ -418,7 +546,7 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 		}
 		return tx.AppendAudit(store.AuditEvent{Type: "streams.binding_updated", Actor: actor,
 			Detail: map[string]any{"binding": b.ID, "enabled": b.Enabled, "maxConcurrency": b.MaxConcurrency,
-				"credentialRotated": rotate}})
+				"credentialRotated": rotate, "viaConnection": b.AuthMode == store.StreamAuthRuntime}})
 	})
 	return b, err
 }

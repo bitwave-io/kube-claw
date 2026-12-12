@@ -372,6 +372,39 @@ type Tx interface {
 	ListStreamTasks(bindingID, status string, limit int) ([]StreamTask, error)
 	// CountStreamTasks counts a binding's tasks in a status.
 	CountStreamTasks(bindingID, status string) (int, error)
+
+	// --- Streams runtime connection (DESIGN.md §30) ---
+
+	// GetStreamsConnection returns the install's single Streams connection, or
+	// ErrNotFound when the install is not connected.
+	GetStreamsConnection() (StreamsConnection, error)
+	// SetStreamsConnection creates or replaces the connection (all columns).
+	SetStreamsConnection(c StreamsConnection) error
+	// SetStreamsConnectionStatus records the sync loop's last result without
+	// touching settings.
+	SetStreamsConnectionStatus(lastSyncAt, lastError string) error
+	// DeleteStreamsConnection removes the connection and every agent link.
+	DeleteStreamsConnection() error
+
+	// CreateStreamsEnrollment stores a pending browser (OAuth) connect attempt
+	// and drops expired ones.
+	CreateStreamsEnrollment(e StreamsEnrollment) error
+	// GetStreamsEnrollment returns a pending attempt by state, or ErrNotFound.
+	GetStreamsEnrollment(state string) (StreamsEnrollment, error)
+	// ConsumeStreamsEnrollment returns and deletes a pending attempt (single
+	// use), or ErrNotFound.
+	ConsumeStreamsEnrollment(state string) (StreamsEnrollment, error)
+
+	// SetStreamsAgentLink creates or replaces a link row (keyed by ExternalID).
+	SetStreamsAgentLink(l StreamsAgentLink) error
+	// GetStreamsAgentLink returns a link by its Streams externalId, or ErrNotFound.
+	GetStreamsAgentLink(externalID string) (StreamsAgentLink, error)
+	// GetStreamsAgentLinkByAgent returns the link of a kube-claw agent, or ErrNotFound.
+	GetStreamsAgentLinkByAgent(namespace, name string) (StreamsAgentLink, error)
+	// ListStreamsAgentLinks returns every link row, by name.
+	ListStreamsAgentLinks() ([]StreamsAgentLink, error)
+	// DeleteStreamsAgentLink removes a link row.
+	DeleteStreamsAgentLink(externalID string) error
 }
 
 // Well-known settings keys (the settings table is a KV; these are the keys the
@@ -431,8 +464,12 @@ type StreamBinding struct {
 	// fixed bearer token instead of a client secret.
 	ClientID         string `json:"clientId,omitempty"`
 	SecretCiphertext []byte `json:"-"`
-	AgentNamespace   string `json:"agentNamespace"`
-	AgentName        string `json:"agentName"`
+	// AuthMode is "" for a pasted credential (ClientID/SecretCiphertext) or
+	// StreamAuthRuntime when the binding has no credential of its own and the
+	// install's Streams connection mints tokens for its agent (DESIGN.md §30).
+	AuthMode       string `json:"authMode,omitempty"`
+	AgentNamespace string `json:"agentNamespace"`
+	AgentName      string `json:"agentName"`
 	// Instructions are appended to every task prompt for this queue.
 	Instructions   string `json:"instructions,omitempty"`
 	MaxConcurrency int    `json:"maxConcurrency"` // concurrent runs (>=1)
@@ -467,6 +504,78 @@ type StreamTask struct {
 	Error           string `json:"error,omitempty"`
 	CreatedAt       string `json:"createdAt"`
 	UpdatedAt       string `json:"updatedAt"`
+}
+
+// StreamAuthRuntime marks a binding that authenticates through the install's
+// Streams runtime connection instead of a pasted credential.
+const StreamAuthRuntime = "runtime"
+
+// StreamsConnection is the install's federated connection to one Streams
+// organization (DESIGN.md §30). It holds no secret and no key: Streams trusts
+// tokens signed by this install's OIDC issuer, and Audience names the
+// connection those tokens are for.
+type StreamsConnection struct {
+	BaseURL   string `json:"baseUrl"`
+	RuntimeID string `json:"runtimeId"`
+	// Audience is the `aud` of every token minted for Streams:
+	// <Streams origin>/api/agent-runtimes/<runtime ID>.
+	Audience       string `json:"audience"`
+	RuntimeName    string `json:"runtimeName,omitempty"`
+	OrganizationID string `json:"organizationId"`
+	// Issuer is this install's OIDC issuer URL as Streams has it registered.
+	Issuer string `json:"issuer,omitempty"`
+	// ControlSubject is the `sub` of control-plane tokens (sync).
+	ControlSubject string `json:"controlSubject"`
+	// Workspaces is the JSON list [{"id","name"}] Streams allows this runtime.
+	Workspaces string `json:"-"`
+	// Scopes are the space-delimited agent scopes the Streams administrator
+	// approved for this runtime; no token can exceed them.
+	Scopes string `json:"scopes,omitempty"`
+	// DefaultWorkspaceID is the workspace agent tokens target.
+	DefaultWorkspaceID string `json:"defaultWorkspaceId,omitempty"`
+	// PodScopes are the space-delimited scopes of tokens handed to agent pods
+	// ("" = the defaults, within Scopes).
+	PodScopes   string `json:"podScopes,omitempty"`
+	ConnectedBy string `json:"connectedBy,omitempty"`
+	ConnectedAt string `json:"connectedAt"`
+	LastSyncAt  string `json:"lastSyncAt,omitempty"`
+	LastError   string `json:"lastError,omitempty"`
+	UpdatedAt   string `json:"updatedAt"`
+}
+
+// StreamsEnrollment is a pending browser connect: the PKCE verifier created
+// before the admin is sent to Streams to approve. Single use, short-lived,
+// bound to the admin (and browser) that started it.
+type StreamsEnrollment struct {
+	State              string `json:"-"`
+	BaseURL            string `json:"baseUrl"`
+	RedirectURI        string `json:"redirectUri"`
+	VerifierCiphertext []byte `json:"-"`
+	CreatedBy          string `json:"createdBy,omitempty"`
+	ExpiresAt          string `json:"expiresAt"`
+}
+
+// StreamsAgentLink is one agent of the Streams runtime as last synced, and the
+// kube-claw agent it maps to (AgentName "" = not hosted here: an adoption
+// candidate created in Streams, or an agent since deleted locally).
+type StreamsAgentLink struct {
+	ExternalID     string `json:"externalId"`
+	AgentNamespace string `json:"agentNamespace,omitempty"`
+	AgentName      string `json:"agentName,omitempty"`
+	StreamsAgentID string `json:"streamsAgentId,omitempty"`
+	// Subject is the token `sub` Streams has on record for this agent.
+	Subject      string `json:"subject,omitempty"`
+	Origin       string `json:"origin,omitempty"`       // runtime | streams
+	RuntimeState string `json:"runtimeState,omitempty"` // unlinked | active | suspended | missing
+	// StreamsDisabled is the Streams administrator's switch; it always wins.
+	StreamsDisabled bool   `json:"streamsDisabled"`
+	Name            string `json:"name,omitempty"`
+	Description     string `json:"description,omitempty"`
+	Scope           string `json:"scope,omitempty"`
+	WorkspaceID     string `json:"workspaceId,omitempty"`
+	// LastError is Streams' per-agent sync error (code: message), if any.
+	LastError string `json:"lastError,omitempty"`
+	SyncedAt  string `json:"syncedAt,omitempty"`
 }
 
 // Stream task statuses.

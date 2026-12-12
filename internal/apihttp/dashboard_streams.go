@@ -62,6 +62,18 @@ func (s *Server) renderStreams(w http.ResponseWriter, r *http.Request, d streams
 	s.renderDash(w, r, "workflows", "Streams queues", streamsBody, d)
 }
 
+// bindingViaConnection reports whether a binding acts through the install's
+// Streams connection (so its agent IS its Streams identity).
+func (s *Server) bindingViaConnection(r *http.Request, id string) bool {
+	via := false
+	_ = s.Store.Tx(r.Context(), func(tx store.Tx) error {
+		b, err := tx.GetStreamBinding(id)
+		via = err == nil && b.AuthMode == store.StreamAuthRuntime
+		return nil
+	})
+	return via
+}
+
 func formInt(r *http.Request, key string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(r.FormValue(key)))
 	return n
@@ -88,6 +100,10 @@ func (s *Server) uiUpdateStreamBinding(w http.ResponseWriter, r *http.Request) {
 	if agent := r.FormValue("agent"); agent != "" {
 		if !s.agentExists(r, "claw-agents", agent) {
 			streamsRedirect(w, r, "error", "Agent not found: "+agent)
+			return
+		}
+		if s.bindingViaConnection(r, id) && !s.mayActAsAgent(r, agent) {
+			streamsRedirect(w, r, "error", errActAsAgent.Error())
 			return
 		}
 		p.AgentName = &agent
@@ -182,7 +198,7 @@ const streamsBody = `{{define "actions"}}<div class=page-actions><a class="btn b
 <dt>Attempts</dt><dd>{{.MaxAttempts}} per item, then submitted with outcome <code>failed</code></dd>
 <dt>Time budget</dt><dd>{{.TimeoutMinutes}} min per item</dd>
 <dt>Streams</dt><dd class=mono>{{.BaseURL}}{{if .WorkspaceID}} · {{.WorkspaceID}}{{end}}</dd>
-<dt>Credential</dt><dd>{{if .ClientID}}OAuth client <code>{{.ClientID}}</code>{{else}}fixed agent token{{end}} <span class=faint>(encrypted, write-only)</span></dd>
+<dt>Credential</dt><dd>{{if eq .AuthMode "runtime"}}Streams connection <span class=faint>(tokens minted for agent <code>{{.AgentName}}</code>; nothing stored)</span>{{else}}{{if .ClientID}}OAuth client <code>{{.ClientID}}</code>{{else}}fixed agent token{{end}} <span class=faint>(encrypted, write-only)</span>{{end}}</dd>
 </dl>
 {{if .LastError}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>Last dispatcher error</div><span class=mono>{{.LastError}}</span></div></div>{{end}}
 {{if .CanManage}}<details class=disclosure><summary>Edit settings</summary>
@@ -198,7 +214,7 @@ const streamsBody = `{{define "actions"}}<div class=page-actions><a class="btn b
 <div class=field><label>Queue instructions</label><textarea name=instructions>{{.Instructions}}</textarea>
 <div class=help>Appended to every work item's prompt for this queue.</div></div>
 <div class=form-grid>
-<div class=field><label>Rotate credential: client id</label><input name=clientId value="{{.ClientID}}" class=mono autocomplete=off></div>
+<div class=field><label>{{if eq .AuthMode "runtime"}}Use a pasted credential instead: client id{{else}}Rotate credential: client id{{end}}</label><input name=clientId value="{{.ClientID}}" class=mono autocomplete=off></div>
 <div class=field><label>New client secret or agent token</label><input name=secret type=password class=mono autocomplete=new-password placeholder="leave blank to keep"></div>
 </div>
 <div class=form-actions><button>Save</button></div>

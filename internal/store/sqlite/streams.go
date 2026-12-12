@@ -10,7 +10,7 @@ import (
 
 const bindingCols = `id, name, base_url, stream_id, stream_name, workspace_id, client_id, secret_cipher, agent_ns, agent_name,
 	instructions, max_concurrency, poll_seconds, max_attempts, timeout_minutes, enabled, last_poll_at, last_error,
-	created_at, updated_at, created_by`
+	created_at, updated_at, created_by, auth_mode`
 
 // SetStreamBinding creates or replaces a Streams binding.
 func (t *tx) SetStreamBinding(b store.StreamBinding) error {
@@ -20,7 +20,7 @@ func (t *tx) SetStreamBinding(b store.StreamBinding) error {
 	}
 	b.UpdatedAt = now
 	_, err := t.tx.Exec(
-		`INSERT INTO stream_bindings (`+bindingCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO stream_bindings (`+bindingCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   name=excluded.name, base_url=excluded.base_url, stream_id=excluded.stream_id, stream_name=excluded.stream_name,
 		   workspace_id=excluded.workspace_id, client_id=excluded.client_id, secret_cipher=excluded.secret_cipher,
@@ -28,10 +28,10 @@ func (t *tx) SetStreamBinding(b store.StreamBinding) error {
 		   max_concurrency=excluded.max_concurrency, poll_seconds=excluded.poll_seconds,
 		   max_attempts=excluded.max_attempts, timeout_minutes=excluded.timeout_minutes,
 		   enabled=excluded.enabled, last_poll_at=excluded.last_poll_at, last_error=excluded.last_error,
-		   updated_at=excluded.updated_at`,
+		   updated_at=excluded.updated_at, auth_mode=excluded.auth_mode`,
 		b.ID, b.Name, b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID, b.ClientID, b.SecretCiphertext,
 		b.AgentNamespace, b.AgentName, b.Instructions, b.MaxConcurrency, b.PollSeconds, b.MaxAttempts,
-		b.TimeoutMinutes, boolInt(b.Enabled), b.LastPollAt, b.LastError, b.CreatedAt, b.UpdatedAt, b.CreatedBy,
+		b.TimeoutMinutes, boolInt(b.Enabled), b.LastPollAt, b.LastError, b.CreatedAt, b.UpdatedAt, b.CreatedBy, b.AuthMode,
 	)
 	if err != nil {
 		return fmt.Errorf("set stream binding: %w", err)
@@ -41,16 +41,17 @@ func (t *tx) SetStreamBinding(b store.StreamBinding) error {
 
 func scanBinding(s interface{ Scan(...any) error }) (store.StreamBinding, error) {
 	var b store.StreamBinding
-	var sname, ws, cid, instr, lastPoll, lastErr, createdBy sql.NullString
+	var sname, ws, cid, instr, lastPoll, lastErr, createdBy, authMode sql.NullString
 	var enabled int
 	err := s.Scan(&b.ID, &b.Name, &b.BaseURL, &b.StreamID, &sname, &ws, &cid, &b.SecretCiphertext,
 		&b.AgentNamespace, &b.AgentName, &instr, &b.MaxConcurrency, &b.PollSeconds, &b.MaxAttempts,
-		&b.TimeoutMinutes, &enabled, &lastPoll, &lastErr, &b.CreatedAt, &b.UpdatedAt, &createdBy)
+		&b.TimeoutMinutes, &enabled, &lastPoll, &lastErr, &b.CreatedAt, &b.UpdatedAt, &createdBy, &authMode)
 	if err != nil {
 		return b, err
 	}
 	b.StreamName, b.WorkspaceID, b.ClientID, b.Instructions = sname.String, ws.String, cid.String, instr.String
 	b.LastPollAt, b.LastError, b.CreatedBy = lastPoll.String, lastErr.String, createdBy.String
+	b.AuthMode = authMode.String
 	b.Enabled = enabled != 0
 	return b, nil
 }

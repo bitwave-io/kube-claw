@@ -18,13 +18,17 @@ func newStreamsCmd() *cobra.Command {
 	c := &cobra.Command{Use: "streams", Short: "Bind Streams work queues to agents (one sandboxed run per work item)"}
 	var name, baseURL, streamID, workspace, clientID, agent, namespace, instructions string
 	var concurrency, pollSeconds, attempts, timeout int
+	var viaConnection bool
 	create := &cobra.Command{
 		Use:   "create",
-		Short: "Bind a Streams stream to an agent; the credential (client secret or agent token) is read from stdin",
+		Short: "Bind a Streams stream to an agent (credential from stdin, or --via-connection to use the install's Streams connection)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			secret, err := readSecretStdin()
-			if err != nil {
-				return err
+			secret := ""
+			if !viaConnection {
+				var err error
+				if secret, err = readSecretStdin(); err != nil {
+					return err
+				}
 			}
 			var out map[string]any
 			if err := apiJSON(http.MethodPost, "/v1/streams/bindings", map[string]any{
@@ -52,6 +56,7 @@ func newStreamsCmd() *cobra.Command {
 	f.IntVar(&pollSeconds, "poll-seconds", 0, "idle poll interval (default 15)")
 	f.IntVar(&attempts, "max-attempts", 0, "tries before an item is submitted with outcome \"failed\" (default 3)")
 	f.IntVar(&timeout, "timeout-minutes", 0, "per-item agent time budget (default 25)")
+	f.BoolVar(&viaConnection, "via-connection", false, "no credential: work the queue as this agent through the install's Streams connection (see `claw streams connect`)")
 	_ = create.MarkFlagRequired("agent")
 	setEnabled := func(enabled bool) func(*cobra.Command, []string) error {
 		return func(_ *cobra.Command, args []string) error {
@@ -76,7 +81,84 @@ func newStreamsCmd() *cobra.Command {
 				return apiJSON(http.MethodDelete, "/v1/streams/bindings/"+args[0], nil, nil)
 			}},
 	)
+	c.AddCommand(streamsConnectionCmds()...)
 	return c
+}
+
+// streamsConnectionCmds manage the install's Streams runtime connection
+// (DESIGN.md §30): OIDC federation, agent sync, and adoption. Admin-only.
+func streamsConnectionCmds() []*cobra.Command {
+	var audience string
+	connect := &cobra.Command{
+		Use:   "connect",
+		Short: "Connect this install to Streams as a runtime (paste the audience Streams shows)",
+		Long: "Connect this install to a Streams organization. Streams trusts tokens signed by this install's OIDC issuer; nothing secret is exchanged.\n\n" +
+			"Two ways:\n" +
+			"  1. In the console, open Streams (Admin) and choose Connect to Streams. You approve the connection in your browser.\n" +
+			"  2. In Streams, open Settings → Developer → Applications, add a runtime with this install's issuer URL\n" +
+			"     (`claw streams status` prints it), then run: claw streams connect --audience <audience shown by Streams>",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			if strings.TrimSpace(audience) == "" {
+				return errors.New("pass --audience <uri> (the audience Streams shows for the runtime), or connect from the console: Admin → Streams → Connect to Streams")
+			}
+			var out map[string]any
+			if err := apiJSON(http.MethodPost, "/v1/streams/connection", map[string]any{"audience": audience}, &out); err != nil {
+				return err
+			}
+			fmt.Printf("connected to %v (%v) in organization %v; agents sync within a minute\n", out["runtimeName"], out["runtimeId"], out["organizationId"])
+			return nil
+		},
+	}
+	connect.Flags().StringVar(&audience, "audience", "", "the runtime's audience from Streams, like https://app.streams.team/api/agent-runtimes/app_…")
+
+	var adoptAgent, adoptNS string
+	adopt := &cobra.Command{
+		Use: "adopt EXTERNAL_ID", Short: "Run an agent created in Streams as an existing kube-claw agent", Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			return apiJSON(http.MethodPost, "/v1/streams/connection/adopt",
+				map[string]any{"externalId": args[0], "agentNamespace": adoptNS, "agentName": adoptAgent}, nil)
+		},
+	}
+	adopt.Flags().StringVar(&adoptAgent, "agent", "", "kube-claw agent that will run the Streams agent")
+	adopt.Flags().StringVar(&adoptNS, "namespace", "claw-agents", "agent namespace")
+	_ = adopt.MarkFlagRequired("agent")
+
+	var defaultWS, podScopes string
+	settings := &cobra.Command{
+		Use: "settings", Short: "Set the connection's default workspace and the scopes of agent pod tokens",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			body := map[string]any{}
+			if cmd.Flags().Changed("default-workspace") {
+				body["defaultWorkspaceId"] = defaultWS
+			}
+			if cmd.Flags().Changed("pod-scopes") {
+				body["podScopes"] = podScopes
+			}
+			if len(body) == 0 {
+				return errors.New("pass --default-workspace and/or --pod-scopes")
+			}
+			return apiJSON(http.MethodPatch, "/v1/streams/connection", body, nil)
+		},
+	}
+	settings.Flags().StringVar(&defaultWS, "default-workspace", "", "workspace id agent tokens act in")
+	settings.Flags().StringVar(&podScopes, "pod-scopes", "", "space-delimited scopes of agent pod tokens (within the scopes approved in Streams)")
+
+	return []*cobra.Command{connect, adopt, settings,
+		{Use: "status", Short: "Show the Streams connection: issuer, audience, workspaces, approved scopes, last sync, and synced agents",
+			RunE: func(_ *cobra.Command, _ []string) error { return apiPrint(http.MethodGet, "/v1/streams/connection") }},
+		{Use: "sync", Short: "Sync agents with Streams now",
+			RunE: func(_ *cobra.Command, _ []string) error {
+				return apiPrint(http.MethodPost, "/v1/streams/connection/sync")
+			}},
+		{Use: "disconnect", Short: "Remove the Streams connection from this install (revoke the runtime in Streams too)",
+			RunE: func(_ *cobra.Command, _ []string) error {
+				if err := apiJSON(http.MethodDelete, "/v1/streams/connection", nil, nil); err != nil {
+					return err
+				}
+				fmt.Println("disconnected. Revoke the runtime in Streams (Settings → Developer → Applications) to end its access there.")
+				return nil
+			}},
+	}
 }
 
 func readSecretStdin() (string, error) {

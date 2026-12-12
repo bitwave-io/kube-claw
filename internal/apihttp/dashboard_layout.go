@@ -51,6 +51,7 @@ var dashNav = []navGroup{
 		{"secrets", "Shared secrets", "/ui/secrets", "key"},
 		{"models", "Models", "/ui/models", "chip"},
 		{"images", "Images", "/ui/base-images", "layers"},
+		{"streams-connection", "Streams", "/ui/streams/connection", "waves"},
 		{"users", "People", "/ui/users", "users"},
 		{"audit", "Audit log", "/ui/audit", "list"},
 		{"settings", "Settings", "/ui/settings", "sliders"},
@@ -274,7 +275,7 @@ const dashLayoutHTML = `{{define "actions"}}{{end}}
     var status = document.getElementById(b.getAttribute("data-streams-lookup"));
     if (!sel || !status) return;
     var body = new URLSearchParams();
-    ["clientId", "secret", "baseUrl"].forEach(function (n) { if (form.elements[n]) body.set(n, form.elements[n].value); });
+    ["clientId", "secret", "baseUrl", "agent"].forEach(function (n) { if (form.elements[n]) body.set(n, form.elements[n].value); });
     function say(text, bad) { status.textContent = text; status.classList.toggle("help-bad", !!bad); }
     b.disabled = true;
     say("Asking Streams…");

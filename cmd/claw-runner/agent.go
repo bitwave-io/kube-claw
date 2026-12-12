@@ -885,7 +885,9 @@ func (s *agentSession) dispatchTool(ctx context.Context, name string, raw []byte
 		// The running command is what the heartbeat reports — it's always
 		// current, unlike narration text (which may be a conclusion).
 		s.setStep("Running `" + firstLine([]byte(in.Command)) + "`…")
-		return runBash(ctx, in.Command)
+		// The run's own short-lived Streams token (if any) is refreshed here and
+		// exists only in this subprocess's environment.
+		return runBash(ctx, in.Command, s.streamsEnv(ctx)...)
 	}
 }
 
@@ -1591,7 +1593,7 @@ func toolEnv() []string {
 	return out
 }
 
-func runBash(parent context.Context, cmd string) string {
+func runBash(parent context.Context, cmd string, extraEnv ...string) string {
 	if strings.TrimSpace(cmd) == "" {
 		return "(empty command)"
 	}
@@ -1599,7 +1601,9 @@ func runBash(parent context.Context, cmd string) string {
 	defer cancel()
 	c := exec.CommandContext(ctx, "bash", "-lc", cmd)
 	c.Dir = "/workspace"
-	c.Env = toolEnv() // strip the runner's own credentials before running agent code
+	// Strip the runner's own credentials before running agent code; extraEnv
+	// (appended last, so it wins) carries per-run values such as STREAMS_TOKEN.
+	c.Env = append(toolEnv(), extraEnv...)
 	out, err := c.CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	// Truncate in the middle, keeping the tail — for a failed cloud CLI command

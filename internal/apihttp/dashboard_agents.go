@@ -111,6 +111,9 @@ type agentForm struct {
 	CustomImage string // spec.image of a CLI-made agent with no toolbox
 	Secrets     map[string]bool
 	IdleTimeout string
+	// Adopt is the Streams externalId this new agent is being built to adopt
+	// (admin-only; DESIGN.md §30.4).
+	Adopt string
 }
 
 type agentFormData struct {
@@ -144,6 +147,7 @@ func (s *Server) agentNewPage(w http.ResponseWriter, r *http.Request) {
 	if len(d.Images) == 1 {
 		d.Form.Toolbox = d.Images[0].Name
 	}
+	s.adoptPrefill(r, &d.Form)
 	s.renderAgentForm(w, r, http.StatusOK, d)
 }
 
@@ -209,7 +213,8 @@ const agentFormBody = `{{define "actions"}}{{if and .D.Form.Edit (or .D.IsOwner 
 {{if and .PrivateCount .PrivateLock}}<div class="callout callout-warn">{{icon "lock"}}<div class=callout-body><div class=callout-title>Private {{if eq .PrivateCount 1}}secret{{else}}secrets{{end}} locked</div>This agent isn't being given its private {{if eq .PrivateCount 1}}secret{{else}}secrets{{end}} because {{.PrivateLock}}. Its runs wait until {{if .IsOwner}}you review the instructions, toolbox and settings below and press <b>Save changes</b>{{else}}{{.Owner}} reviews and saves it{{end}}.</div></div>
 {{else if and .PrivateCount .CanManage (not .IsOwner)}}<div class="callout callout-warn">{{icon "lock"}}<div class=callout-body><div class=callout-title>This agent holds {{plural .PrivateCount "private secret"}}</div>Only {{.Owner}} can use or change {{if eq .PrivateCount 1}}it{{else}}them{{end}}. If you save a change here, the agent stops receiving {{if eq .PrivateCount 1}}it{{else}}them{{end}} — and its runs wait — until {{.Owner}} reviews your change.</div></div>{{end}}
 {{if not .Images}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>No toolboxes yet</div>An admin needs to register a base image (on the Images page) before agents can be created.</div></div>{{end}}
-<form method=post action="{{if .Form.Edit}}/ui/agents/update{{else}}/ui/agents/create{{end}}" class="panel panel-narrow form agent-form">
+<form method=post action="{{if .Form.Edit}}/ui/agents/update{{else}}/ui/agents/create{{end}}" class="panel panel-narrow form agent-form">{{if .Form.Adopt}}<input type=hidden name=adopt value="{{.Form.Adopt}}">
+<div class="callout callout-ok">{{icon "check"}}<div class=callout-body>This agent will run the Streams agent <code>{{.Form.Adopt}}</code>. Its name and description stay managed in Streams.</div></div>{{end}}
 <fieldset class="bare"{{if not .CanManage}} disabled{{end}}>
 <div class=form-grid>
 <div class=field><label for=ag-display>Display name</label><input id=ag-display name=displayName value="{{.Form.DisplayName}}" placeholder="GCP cost helper" maxlength=80></div>
@@ -353,6 +358,17 @@ func (s *Server) uiCreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.saveAgentPrompt(r, f.Name, f.Prompt, "agent.created")
+	if rt := s.runtime(); rt != nil && f.Adopt != "" && isAdminReq(r) {
+		// Built to adopt an agent created in Streams: link it before the first
+		// sync so it is never pushed up as a second identity.
+		if err := rt.Adopt(r.Context(), f.Adopt, agentsNS, f.Name, streamsActor(r)); err != nil {
+			redirectError(w, r, "/ui/streams/connection", "Created "+f.Name+", but linking it to the Streams agent failed: "+err.Error())
+			return
+		}
+		redirectNotice(w, r, "/ui/streams/connection", "Created "+f.Name+" and linked it to the Streams agent.")
+		return
+	}
+	s.syncStreamsAgents()
 	redirectNotice(w, r, "/ui/agents/edit?name="+f.Name, "Created "+f.Name+". Connect it to something with a workflow.")
 }
 
@@ -408,6 +424,7 @@ func (s *Server) agentUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.saveAgentPrompt(r, f.Name, f.Prompt, "agent.updated")
+	s.syncStreamsAgents()
 	notice := "Saved. Changes apply from the next run."
 	if s.AgentSecrets != nil && d.PrivateCount > 0 {
 		// The creator saving is them confirming the agent as it now stands (a
@@ -452,6 +469,7 @@ func (s *Server) uiDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	if s.AgentSecrets != nil {
 		_ = s.AgentSecrets.DeleteAll(r.Context(), agentsNS, name, streamsActor(r))
 	}
+	s.syncStreamsAgents()
 	redirectNotice(w, r, "/ui/agents", "Deleted "+name+".")
 }
 
@@ -519,7 +537,7 @@ func agentTitle(a *clawv1alpha1.Agent) string {
 func formAgent(r *http.Request) agentForm {
 	f := agentForm{Name: strings.TrimSpace(r.FormValue("name")), DisplayName: r.FormValue("displayName"),
 		Prompt: strings.TrimSpace(r.FormValue("prompt")), Toolbox: r.FormValue("toolbox"),
-		IdleTimeout: r.FormValue("idleTimeout"), Secrets: map[string]bool{}}
+		IdleTimeout: r.FormValue("idleTimeout"), Secrets: map[string]bool{}, Adopt: r.FormValue("adopt")}
 	for _, n := range r.Form["secrets"] {
 		f.Secrets[n] = true
 	}
