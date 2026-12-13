@@ -228,7 +228,7 @@ func (s *agentSession) harnessTurn(ctx context.Context, userText string) (string
 			startWatcher()
 			continue
 		}
-		if s.taskMode && !s.isTaskSubmitted() && !s.submitNudged {
+		if s.taskMode && !s.taskDone() && !s.submitNudged {
 			s.submitNudged = true
 			prompt = submitNudge
 			startWatcher()

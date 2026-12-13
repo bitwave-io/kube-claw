@@ -4,7 +4,8 @@
 // launches one sandboxed run per item.
 //
 // client.go is a small, standard-library REST client for the Streams agent Work
-// API (claim / renew / release / submit + credential exchange). It mirrors the
+// API (claim / renew / release / submit + credential exchange) and task-thread
+// messages. It mirrors the
 // official Go SDK's safety rules — HTTPS only (except loopback and in-cluster
 // service hosts), no redirects, no cookies, bounded responses, no automatic
 // retries of writes — without importing it (the SDK is a private module; this
@@ -22,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +40,20 @@ type Stream struct {
 	OutputSchema   json.RawMessage `json:"outputSchema,omitempty"`
 	LeaseSeconds   int             `json:"leaseSeconds"`
 	ApprovalPolicy string          `json:"approvalPolicy"`
+	// Paused: an editor stopped agents taking work from the stream. Claims are
+	// refused (409 stream_paused); renew, release and submit keep working.
+	Paused bool         `json:"paused"`
+	Pause  *StreamPause `json:"pause,omitempty"`
+}
+
+// StreamPause says who paused a stream, when, and why (present while paused).
+type StreamPause struct {
+	Actor struct {
+		Name string `json:"name"`
+		Kind string `json:"kind"`
+	} `json:"actor"`
+	At     string `json:"at"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // Lease is a reservation's public metadata (the token is returned separately).
@@ -55,8 +71,11 @@ type Item struct {
 	Status       string          `json:"status"`
 	Input        json.RawMessage `json:"input"`
 	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
-	Lease        *Lease          `json:"lease,omitempty"`
-	Attempts     []struct {
+	// ThreadID names the task's discussion thread when Streams has task threads
+	// on. Opaque: always taken from the task, never built.
+	ThreadID string `json:"threadId,omitempty"`
+	Lease    *Lease `json:"lease,omitempty"`
+	Attempts []struct {
 		Generation int `json:"generation"`
 	} `json:"attempts"`
 }
@@ -70,11 +89,13 @@ type Claim struct {
 // APIError is a non-2xx Streams response. Message is kept ONLY for the
 // validation codes an agent can act on (invalid_work — Streams' code for
 // schema/command validation — plus invalid_output/input/command) — other
-// bodies may echo sensitive data and are dropped.
+// bodies may echo sensitive data and are dropped. RetryAfter carries a 429's
+// Retry-After delay.
 type APIError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -94,6 +115,17 @@ func IsValidation(err error) bool {
 	return IsCode(err, "invalid_work", "invalid_output", "invalid_input")
 }
 
+// RateLimited reports whether err is a Streams rate-limit refusal (HTTP 429
+// rate_limited, or this client holding back until an earlier one's
+// Retry-After passes) and how long to wait before trying again.
+func RateLimited(err error) (time.Duration, bool) {
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusTooManyRequests {
+		return 0, false
+	}
+	return ae.RetryAfter, true
+}
+
 // IsCode reports whether err is a Streams APIError with one of the codes.
 func IsCode(err error, codes ...string) bool {
 	var ae *APIError
@@ -109,11 +141,77 @@ func IsCode(err error, codes ...string) bool {
 }
 
 // Client calls one Streams origin with one agent credential.
+//
+// Streams budgets agent traffic per credential (work commands and thread
+// posts separately; reads are free) and answers 429 with Retry-After once a
+// budget is spent. A Client remembers that answer: until the delay passes it
+// refuses the same kind of call itself, without a request, so every binding
+// sharing the Client (the Service shares one per credential) backs off
+// together instead of each finding out separately.
 type Client struct {
 	base      *url.URL
 	http      *http.Client
 	tokens    tokenSource
 	workspace string
+
+	// now is the clock for the rate-limit gates (the Service's clock in tests).
+	now func() time.Time
+
+	mu           sync.Mutex
+	gates        map[budget]time.Time // budget → no call before this time
+	threadDenied time.Time            // insufficient_scope on a thread: don't probe again before this
+}
+
+// budget is a Streams per-credential traffic budget.
+type budget string
+
+const (
+	workBudget    budget = "work commands"
+	messageBudget budget = "thread messages"
+)
+
+// DefaultRetryAfter is used when a 429 carries no usable Retry-After.
+const DefaultRetryAfter = 30 * time.Second
+
+func (c *Client) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// held returns a local refusal while a budget is waiting out a 429.
+func (c *Client) held(b budget) error {
+	c.mu.Lock()
+	until := c.gates[b]
+	c.mu.Unlock()
+	now := c.clock()
+	if until.IsZero() || !now.Before(until) {
+		return nil
+	}
+	wait := until.Sub(now).Round(time.Second)
+	if wait < time.Second {
+		wait = time.Second
+	}
+	return &APIError{StatusCode: http.StatusTooManyRequests, Code: "rate_limited", RetryAfter: wait,
+		Message: fmt.Sprintf("waiting out the Streams %s rate limit", b)}
+}
+
+// noteLimit records a 429 on a budget so later calls wait it out.
+func (c *Client) noteLimit(b budget, err error) {
+	ra, ok := RateLimited(err)
+	if !ok {
+		return
+	}
+	until := c.clock().Add(ra)
+	c.mu.Lock()
+	if c.gates == nil {
+		c.gates = map[budget]time.Time{}
+	}
+	if until.After(c.gates[b]) {
+		c.gates[b] = until
+	}
+	c.mu.Unlock()
 }
 
 type tokenSource interface {
@@ -300,6 +398,9 @@ type commandResult struct {
 }
 
 func (c *Client) execute(ctx context.Context, cmd command) (*commandResult, error) {
+	if err := c.held(workBudget); err != nil {
+		return nil, err
+	}
 	if cmd.Data == nil {
 		cmd.Data = map[string]any{}
 	}
@@ -310,6 +411,7 @@ func (c *Client) execute(ctx context.Context, cmd command) (*commandResult, erro
 	}
 	var out commandResult
 	if err := c.authed(ctx, http.MethodPost, "/api/work/commands", nil, body, &out); err != nil {
+		c.noteLimit(workBudget, err)
 		return nil, err
 	}
 	return &out, nil
@@ -381,6 +483,78 @@ func (c *Client) GetStream(ctx context.Context, streamID string) (*Stream, error
 	}
 	return nil, &APIError{StatusCode: http.StatusNotFound, Code: "not_found",
 		Message: "stream not visible to this agent (check the stream's agent grants)"}
+}
+
+// ThreadMessage is one message in a task thread.
+type ThreadMessage struct {
+	ID        string `json:"id"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"createdAt"`
+	Sender    struct {
+		ID   string `json:"id"`
+		Kind string `json:"kind"` // human | agent
+		Name string `json:"name"`
+	} `json:"sender"`
+}
+
+// ThreadPage is a page of thread messages. Pass NextCursor as after to read on.
+type ThreadPage struct {
+	Messages   []ThreadMessage `json:"messages"`
+	NextCursor int             `json:"nextCursor"`
+	HasMore    bool            `json:"hasMore"`
+}
+
+// ThreadMessages reads a task thread after a cursor (0 = from the start).
+// Needs conversations:read; reads are not rate limited. A thread nobody has
+// posted to reads as an empty page.
+func (c *Client) ThreadMessages(ctx context.Context, threadID string, after, limit int) (*ThreadPage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	q := url.Values{"after": {fmt.Sprint(after)}, "limit": {fmt.Sprint(limit)}}
+	var out ThreadPage
+	if err := c.authed(ctx, http.MethodGet, "/api/conversations/"+url.PathEscape(threadID)+"/messages", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PostThreadMessage posts to a task thread. Needs messages:write and counts
+// against the credential's message budget. Retrying with the same
+// idempotencyKey returns the original message instead of posting twice.
+func (c *Client) PostThreadMessage(ctx context.Context, threadID, body, idemKey string) (*ThreadMessage, error) {
+	if err := c.held(messageBudget); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(map[string]string{"body": body, "idempotencyKey": idemKey})
+	if err != nil {
+		return nil, err
+	}
+	var out ThreadMessage
+	if err := c.authed(ctx, http.MethodPost, "/api/conversations/"+url.PathEscape(threadID)+"/messages", nil, raw, &out); err != nil {
+		c.noteLimit(messageBudget, err)
+		return nil, err
+	}
+	return &out, nil
+}
+
+// threadScopeMissing reports (and remembers for a while) that this credential
+// can't use task threads, so callers stop probing on every task.
+func (c *Client) threadScopeMissing(err error) bool {
+	if !IsCode(err, "insufficient_scope") {
+		return false
+	}
+	c.mu.Lock()
+	c.threadDenied = c.clock().Add(10 * time.Minute)
+	c.mu.Unlock()
+	return true
+}
+
+// threadsDenied reports whether a recent call found the thread scopes missing.
+func (c *Client) threadsDenied() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.clock().Before(c.threadDenied)
 }
 
 // maxStreamPages bounds ListStreams; an agent with more streams than this is
@@ -476,7 +650,14 @@ func sendJSON(hc *http.Client, req *http.Request, out any) error {
 		return errors.New("streams: response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return apiError(resp.StatusCode, data)
+		e := apiError(resp.StatusCode, data)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			e.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), time.Now())
+			if e.Code == "" {
+				e.Code = "rate_limited"
+			}
+		}
+		return e
 	}
 	if out == nil {
 		return nil
@@ -510,6 +691,24 @@ func apiError(status int, body []byte) *APIError {
 		e.Message = msg
 	}
 	return e
+}
+
+// retryAfter parses a Retry-After header (delay seconds or an HTTP date).
+func retryAfter(h string, now time.Time) time.Duration {
+	h = strings.TrimSpace(h)
+	if n, err := strconv.Atoi(h); err == nil && n >= 0 {
+		if n == 0 {
+			return time.Second
+		}
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d.Round(time.Second)
+		}
+		return time.Second
+	}
+	return DefaultRetryAfter
 }
 
 func validOAuthCode(s string) bool {

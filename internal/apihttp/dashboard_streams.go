@@ -184,7 +184,7 @@ const streamsBody = `{{define "actions"}}<div class=page-actions><a class="btn b
 <div class=cell-stack><span class=panel-title>{{.Name}}</span>
 <span class=cell-sub>{{if .StreamName}}{{.StreamName}} · {{end}}<code>{{.StreamID}}</code> → agent <code>{{.AgentName}}</code>{{if .Owner}} · by {{.Owner}}{{end}}</span></div>
 <div class=cell-actions>
-{{if .Enabled}}<span class=pill data-state=enabled>claiming</span>{{else}}<span class=pill data-state=paused>paused</span>{{end}}
+{{if not .Enabled}}<span class=pill data-state=paused>paused</span>{{else if .StreamPaused}}<span class=pill data-state=paused title="The stream is paused in Streams">paused in Streams</span>{{else}}<span class=pill data-state=enabled>claiming</span>{{end}}
 {{if .CanManage}}<form method=post action=/ui/streams/poll><input type=hidden name=id value="{{.ID}}"><button class="btn-secondary btn-sm">Poll now</button></form>
 <form method=post action=/ui/streams/toggle><input type=hidden name=id value="{{.ID}}">
 {{if .Enabled}}<input type=hidden name=enabled value=false><button class="btn-secondary btn-sm">Pause</button>{{else}}<input type=hidden name=enabled value=true><button class=btn-sm>Resume</button>{{end}}</form>
@@ -200,6 +200,8 @@ const streamsBody = `{{define "actions"}}<div class=page-actions><a class="btn b
 <dt>Streams</dt><dd class=mono>{{.BaseURL}}{{if .WorkspaceID}} · {{.WorkspaceID}}{{end}}</dd>
 <dt>Credential</dt><dd>{{if eq .AuthMode "runtime"}}Streams connection <span class=faint>(tokens minted for agent <code>{{.AgentName}}</code>; nothing stored)</span>{{else}}{{if .ClientID}}OAuth client <code>{{.ClientID}}</code>{{else}}fixed agent token{{end}} <span class=faint>(encrypted, write-only)</span>{{end}}</dd>
 </dl>
+{{if .StreamPaused}}<div class="callout callout-info">{{icon "info"}}<div class=callout-body><div class=callout-title>Paused in Streams</div>The stream is paused in Streams{{with .StreamPause}}{{if .By}} by {{.By}}{{end}}{{if .At}} at {{template "ts" .At}}{{end}}{{if .Reason}}: “{{.Reason}}”{{end}}{{end}}. Nothing new is claimed until it is resumed there; kube-claw checks about once a minute. Items already in flight keep their leases and can still submit.</div></div>{{end}}
+{{if .ThreadNote}}<div class="callout callout-info">{{icon "info"}}<div class=callout-body><div class=callout-title>Task threads not in use</div>{{.ThreadNote}}.</div></div>{{end}}
 {{if .LastError}}<div class="callout callout-warn">{{icon "alert"}}<div class=callout-body><div class=callout-title>Last dispatcher error</div><span class=mono>{{.LastError}}</span></div></div>{{end}}
 {{if .CanManage}}<details class=disclosure><summary>Edit settings</summary>
 <form method=post action=/ui/streams/update class="disclosure-body form">
@@ -220,7 +222,7 @@ const streamsBody = `{{define "actions"}}<div class=page-actions><a class="btn b
 <div class=form-actions><button>Save</button></div>
 </form></details>{{end}}
 </div>{{else}}{{if .D.Enabled}}<div class=empty-state><div class=empty-state-title>No queue workflows yet</div>
-<p>In Streams, create an agent with a client-credentials credential scoped to <code>work:read work:claim work:submit</code> and grant it the stream. Then <a href="/ui/workflows/new?kind=queue">add a queue workflow</a>.</p></div>{{end}}{{end}}
+<p>In Streams, create an agent with a client-credentials credential scoped to <code>work:read work:claim work:submit</code> (add <code>conversations:read messages:write</code> to let agents use each task's discussion thread) and grant it the stream. Then <a href="/ui/workflows/new?kind=queue">add a queue workflow</a>.</p></div>{{end}}{{end}}
 
 <div class=section-head><h2>Recent work items</h2></div>
 <div class="table-wrap tall"><table>

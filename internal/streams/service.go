@@ -64,6 +64,7 @@ type Service struct {
 
 	mu       sync.Mutex
 	clients  map[string]cachedClient // binding id → client (rebuilt when the binding changes)
+	shared   map[string]*Client      // credential fingerprint → the one client for it
 	nextPoll map[string]time.Time    // binding id → earliest next claim poll
 	locks    map[string]*sync.Mutex  // run id → task transition lock
 }
@@ -102,9 +103,12 @@ func (s *Service) dropLock(runID string) {
 	s.mu.Unlock()
 }
 
-// client returns the (cached) Streams client for a binding.
+// client returns the (cached) Streams client for a binding. Bindings that use
+// the same credential share one client — and so one access-token cache and
+// one view of the credential's rate limits, which Streams counts per
+// credential, not per binding.
 func (s *Service) client(b store.StreamBinding) (*Client, error) {
-	version := b.UpdatedAt
+	version, audience := b.UpdatedAt, ""
 	if b.AuthMode == store.StreamAuthRuntime {
 		// A connection-backed client is also tied to the connection it was
 		// built for: re-enrolling elsewhere must not reuse it.
@@ -112,7 +116,8 @@ func (s *Service) client(b store.StreamBinding) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		version += "|" + conn.Audience
+		audience = conn.Audience
+		version += "|" + audience
 	}
 	s.mu.Lock()
 	if cc, ok := s.clients[b.ID]; ok && cc.version == version {
@@ -120,30 +125,47 @@ func (s *Service) client(b store.StreamBinding) (*Client, error) {
 		return cc.c, nil
 	}
 	s.mu.Unlock()
-	var c *Client
+	// Bindings that act as the same identity share one client: the same
+	// pasted credential, or the same agent through the same connection.
+	var fp string
+	var build func() (*Client, error)
 	if b.AuthMode == store.StreamAuthRuntime {
-		rc, _, err := s.Runtime.AgentClient(context.Background(), b.AgentNamespace, b.AgentName, b.WorkspaceID)
-		if err != nil {
-			return nil, err
+		fp = strings.Join([]string{"runtime", audience, b.AgentNamespace, b.AgentName, b.WorkspaceID}, "\x00")
+		build = func() (*Client, error) {
+			c, _, err := s.Runtime.AgentClient(context.Background(), b.AgentNamespace, b.AgentName, b.WorkspaceID)
+			return c, err
 		}
-		c = rc
 	} else {
 		secret, err := s.Cipher.Decrypt(b.SecretCiphertext, []byte(credentialAD))
 		if err != nil {
 			return nil, fmt.Errorf("decrypt streams credential: %w", err)
 		}
-		c, err = NewClient(Config{BaseURL: b.BaseURL, ClientID: b.ClientID, Secret: string(secret),
-			WorkspaceID: b.WorkspaceID, HTTPClient: s.HTTPClient})
-		if err != nil {
-			return nil, err
+		sum := sha256.Sum256([]byte(strings.Join([]string{b.BaseURL, b.WorkspaceID, b.ClientID, string(secret)}, "\x00")))
+		fp = hex.EncodeToString(sum[:])
+		build = func() (*Client, error) {
+			return NewClient(Config{BaseURL: b.BaseURL, ClientID: b.ClientID, Secret: string(secret),
+				WorkspaceID: b.WorkspaceID, HTTPClient: s.HTTPClient})
 		}
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.shared[fp]
+	if c == nil {
+		var err error
+		c, err = build()
+		if err != nil {
+			return nil, err
+		}
+		c.now = s.clock
+		if s.shared == nil {
+			s.shared = map[string]*Client{}
+		}
+		s.shared[fp] = c
+	}
 	if s.clients == nil {
 		s.clients = map[string]cachedClient{}
 	}
 	s.clients[b.ID] = cachedClient{version: version, c: c}
-	s.mu.Unlock()
 	return c, nil
 }
 
@@ -290,8 +312,13 @@ func (s *Service) CreateBinding(ctx context.Context, in BindingInput, actor stri
 		TimeoutMinutes: in.TimeoutMinutes, Enabled: in.Enabled == nil || *in.Enabled,
 		CreatedBy: in.CreatedBy,
 	}
+	b.StreamPause = s.pauseOf(stream, nil)
+	b.StreamPaused = b.StreamPause != nil
 	err = s.Store.Tx(ctx, func(tx store.Tx) error {
 		if err := tx.SetStreamBinding(b); err != nil {
+			return err
+		}
+		if err := tx.SetStreamBindingPause(b.ID, b.StreamPause); err != nil {
 			return err
 		}
 		return tx.AppendAudit(store.AuditEvent{Type: "streams.binding_created", Actor: actor,
@@ -494,6 +521,7 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 	}
 	// A pasted credential always wins; otherwise the binding stays (or, when
 	// asked, becomes) connection-backed.
+	verified := false
 	viaRuntime := !rotate && (cur.AuthMode == store.StreamAuthRuntime || (p.UseConnection != nil && *p.UseConnection))
 	switch {
 	case viaRuntime:
@@ -513,6 +541,9 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 			}
 			b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID = connBase, stream.ID, stream.Name, ws
 			b.ClientID, b.SecretCiphertext, b.AuthMode = "", nil, store.StreamAuthRuntime
+			b.StreamPause = s.pauseOf(stream, cur.StreamPause)
+			b.StreamPaused, verified = b.StreamPause != nil, true
+			b.ThreadNote = "" // a different identity may have the thread scopes
 		}
 	case rotate || base.String() != cur.BaseURL || in.StreamID != cur.StreamID || in.WorkspaceID != cur.WorkspaceID:
 		secret, clientID := in.Secret, in.ClientID
@@ -539,10 +570,23 @@ func (s *Service) UpdateBinding(ctx context.Context, id string, p BindingPatch, 
 		}
 		b.BaseURL, b.StreamID, b.StreamName, b.WorkspaceID = base.String(), stream.ID, stream.Name, in.WorkspaceID
 		b.ClientID, b.SecretCiphertext, b.AuthMode = clientID, ct, ""
+		b.StreamPause = s.pauseOf(stream, cur.StreamPause)
+		b.StreamPaused, verified = b.StreamPause != nil, true
+		if rotate {
+			b.ThreadNote = "" // a new credential may have the thread scopes
+		}
 	}
 	err = s.Store.Tx(ctx, func(tx store.Tx) error {
 		if err := tx.SetStreamBinding(b); err != nil {
 			return err
+		}
+		if verified {
+			if err := tx.SetStreamBindingPause(b.ID, b.StreamPause); err != nil {
+				return err
+			}
+			if err := tx.SetStreamBindingThreadNote(b.ID, b.ThreadNote); err != nil {
+				return err
+			}
 		}
 		return tx.AppendAudit(store.AuditEvent{Type: "streams.binding_updated", Actor: actor,
 			Detail: map[string]any{"binding": b.ID, "enabled": b.Enabled, "maxConcurrency": b.MaxConcurrency,
@@ -647,6 +691,14 @@ type TaskContext struct {
 	Title        string          `json:"title"`
 	Status       string          `json:"status"`
 	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+	Thread       ThreadStatus    `json:"thread"`
+}
+
+// ThreadStatus says whether the run can use its work item's discussion thread
+// (through the controller — the pod never holds the Streams credential).
+type ThreadStatus struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"` // why not, when unavailable
 }
 
 // SubmitResult is the agent's submit_result outcome.
@@ -659,6 +711,11 @@ var ErrNotStreamsRun = errors.New("this run is not serving a Streams work item")
 
 // ErrAlreadySubmitted is returned for a second submission on the same task.
 var ErrAlreadySubmitted = errors.New("a result was already submitted for this work item")
+
+// ErrReservationLost is returned when the task's Streams reservation is gone
+// (expired, taken over by another worker, or the item deleted): nothing the
+// agent submits can be recorded any more.
+var ErrReservationLost = errors.New("this work item's reservation is no longer held, so the result can't be recorded")
 
 // Submit records the agent's result for the work item its run is serving. The
 // controller holds the lease token; the agent only supplies output + outcome.
@@ -697,7 +754,7 @@ func (s *Service) Submit(ctx context.Context, runID string, output json.RawMessa
 	case store.StreamTaskSubmitted:
 		return SubmitResult{}, ErrAlreadySubmitted
 	default:
-		return SubmitResult{}, fmt.Errorf("this work item's reservation is no longer held (%s): the result can't be submitted", t.Status)
+		return SubmitResult{}, fmt.Errorf("%w (%s)", ErrReservationLost, t.Status)
 	}
 	c, err := s.client(b)
 	if err != nil {
@@ -707,6 +764,8 @@ func (s *Service) Submit(ctx context.Context, runID string, output json.RawMessa
 	if err != nil {
 		return SubmitResult{}, err
 	}
+	// The key is derived from the output, so an agent retrying the same result
+	// (after a 429 or a lost response) replays one submission, never two.
 	compact := new(bytes.Buffer)
 	_ = json.Compact(compact, output)
 	sum := sha256.Sum256(append(compact.Bytes(), []byte("\x00"+outcome)...))
@@ -715,9 +774,10 @@ func (s *Service) Submit(ctx context.Context, runID string, output json.RawMessa
 	defer cancel()
 	item, err := c.Submit(sctx, b.StreamID, t.ItemID, string(tok), t.Generation, compact.Bytes(), outcome, key)
 	if err != nil {
-		if IsCode(err, "stale_lease", "lease_expired") {
-			t.Status, t.Error, t.LeaseCiphertext = store.StreamTaskLost, "lease lost before submit", nil
+		if IsCode(err, "stale_lease", "not_found") {
+			t.Status, t.Error, t.LeaseCiphertext = store.StreamTaskLost, "lease lost before submit: "+err.Error(), nil
 			_ = s.Store.Tx(ctx, func(tx store.Tx) error { return tx.UpdateStreamTask(t) })
+			return SubmitResult{}, fmt.Errorf("%w: %v", ErrReservationLost, err)
 		}
 		return SubmitResult{}, err
 	}
@@ -754,6 +814,7 @@ func (s *Service) Task(ctx context.Context, runID string) (TaskContext, error) {
 	if t.OutputSchema != "" {
 		tc.OutputSchema = json.RawMessage(t.OutputSchema)
 	}
+	tc.Thread = s.probeThread(ctx, t)
 	return tc, nil
 }
 

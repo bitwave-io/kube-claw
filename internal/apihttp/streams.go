@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -15,9 +17,10 @@ import (
 // Streams work-queue integration endpoints (DESIGN.md §25).
 //
 // Admin listener: binding management (JSON API + the /ui/streams page).
-// Agent listener: the run-token-gated submit_result callback. The agent only
-// ever sends output + outcome; the controller holds the Streams credential
-// and the lease token and performs the submit itself.
+// Agent listener: the run-token-gated submit_result and task-thread
+// callbacks. The agent only ever sends output + outcome (or a message); the
+// controller holds the Streams credential and the lease token and makes the
+// Streams calls itself.
 
 // streamsActor names the authenticated operator for audit records.
 func streamsActor(r *http.Request) string {
@@ -241,34 +244,131 @@ func (s *Server) submitTaskResult(w http.ResponseWriter, r *http.Request) {
 		req.Output = json.RawMessage(output)
 	}
 	res, err := s.Streams.Submit(r.Context(), runID, req.Output, req.Outcome)
+	if err == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "submitted", "itemStatus": res.ItemStatus})
+		return
+	}
+	writeTaskErr(w, err, "submitting to Streams failed")
+}
+
+// taskErr is the agent-facing error body of the task callbacks. code tells
+// the runner what to tell the model: fix the output (invalid_output), retry
+// the SAME request after retryAfter seconds (rate_limited), or stop because
+// the reservation is gone (reservation_lost).
+type taskErr struct {
+	Error      string `json:"error"`
+	Code       string `json:"code"`
+	RetryAfter int    `json:"retryAfter,omitempty"`
+}
+
+// taskErrorResponse maps a Streams service error to the agent callback's
+// status and body. Only payload validation is "fix your output"; nothing
+// sensitive is retained in APIError (bodies are dropped except validation
+// messages).
+func taskErrorResponse(err error, fallback string) (int, taskErr) {
 	var ae *streams.APIError
 	switch {
-	case err == nil:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "submitted", "itemStatus": res.ItemStatus})
 	case errors.Is(err, streams.ErrNotStreamsRun):
-		writeErr(w, http.StatusNotFound, err.Error())
+		return http.StatusNotFound, taskErr{Error: err.Error(), Code: "not_a_task"}
 	case errors.Is(err, streams.ErrAlreadySubmitted):
-		writeErr(w, http.StatusConflict, err.Error())
-	case errors.As(err, &ae) && ae.StatusCode >= 400 && ae.StatusCode < 500:
-		// Validation (schema) and lease errors go back to the agent verbatim so it
-		// can fix its output; nothing sensitive is retained in APIError.
-		writeErr(w, http.StatusUnprocessableEntity, ae.Error())
-	default:
-		writeErr(w, http.StatusBadGateway, "submitting to Streams failed: "+err.Error())
+		return http.StatusConflict, taskErr{Error: err.Error(), Code: "already_submitted"}
+	case errors.Is(err, streams.ErrReservationLost):
+		return http.StatusGone, taskErr{Error: err.Error(), Code: "reservation_lost"}
+	case errors.Is(err, streams.ErrNoThread):
+		return http.StatusNotFound, taskErr{Error: err.Error(), Code: "no_thread"}
 	}
+	if ra, limited := streams.RateLimited(err); limited {
+		secs := int((ra + time.Second - 1) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		return http.StatusTooManyRequests, taskErr{Error: "Streams rate limit reached for this credential", Code: "rate_limited", RetryAfter: secs}
+	}
+	switch {
+	case streams.IsCode(err, "stale_lease", "not_found"):
+		return http.StatusGone, taskErr{Error: "this work item's reservation is no longer held: " + err.Error(), Code: "reservation_lost"}
+	case streams.IsCode(err, "insufficient_scope"):
+		return http.StatusForbidden, taskErr{Error: "the Streams credential lacks the task-thread scopes (conversations:read, messages:write)", Code: "thread_unavailable"}
+	case streams.IsValidation(err) || streams.IsCode(err, "request_too_large"):
+		return http.StatusUnprocessableEntity, taskErr{Error: err.Error(), Code: "invalid_output"}
+	case errors.As(err, &ae) && ae.StatusCode >= 400 && ae.StatusCode < 500:
+		return http.StatusBadGateway, taskErr{Error: "Streams refused the request: " + ae.Error(), Code: "streams_refused"}
+	}
+	return http.StatusBadGateway, taskErr{Error: fallback + ": " + err.Error(), Code: "streams_unavailable"}
+}
+
+func writeTaskErr(w http.ResponseWriter, err error, fallback string) {
+	status, body := taskErrorResponse(err, fallback)
+	if body.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(body.RetryAfter))
+	}
+	writeJSON(w, status, body)
+}
+
+// runTokenOK is the exact run-token match the task callbacks require.
+func (s *Server) runTokenOK(w http.ResponseWriter, r *http.Request) bool {
+	if claims, err := s.Signer.Verify(bearer(r)); err != nil || claims.RunID != r.PathValue("id") {
+		writeErr(w, http.StatusUnauthorized, "invalid session token")
+		return false
+	}
+	return s.streamsEnabled(w)
+}
+
+// getTaskThread reads the calling run's task thread (after=cursor). The
+// controller reads with the binding's credential; the pod never holds it.
+func (s *Server) getTaskThread(w http.ResponseWriter, r *http.Request) {
+	if !s.runTokenOK(w, r) {
+		return
+	}
+	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+	if after < 0 {
+		after = 0
+	}
+	page, err := s.Streams.ThreadMessages(r.Context(), r.PathValue("id"), after)
+	if err != nil {
+		writeTaskErr(w, err, "reading the Streams thread failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+type threadPostReq struct {
+	Body string `json:"body"`
+	// Key makes a retry return the original message instead of posting twice.
+	Key string `json:"key"`
+}
+
+// postTaskThread posts a message from the calling run to its task thread,
+// masking known secrets first (like every other outgoing sink).
+func (s *Server) postTaskThread(w http.ResponseWriter, r *http.Request) {
+	if !s.runTokenOK(w, r) {
+		return
+	}
+	runID := r.PathValue("id")
+	var req threadPostReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "body must be JSON {\"body\": \"...\", \"key\": \"...\"}")
+		return
+	}
+	if len(req.Key) > 80 {
+		writeErr(w, http.StatusBadRequest, "key must be at most 80 characters")
+		return
+	}
+	s.maskOutgoing(r.Context(), runID, "task thread", &req.Body)
+	msg, err := s.Streams.PostThread(r.Context(), runID, req.Body, req.Key)
+	if err != nil {
+		writeTaskErr(w, err, "posting to the Streams thread failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "posted", "id": msg.ID})
 }
 
 // getRunTask returns the work item context for the calling run.
 func (s *Server) getRunTask(w http.ResponseWriter, r *http.Request) {
-	runID := r.PathValue("id")
-	if claims, err := s.Signer.Verify(bearer(r)); err != nil || claims.RunID != runID {
-		writeErr(w, http.StatusUnauthorized, "invalid session token")
+	if !s.runTokenOK(w, r) {
 		return
 	}
-	if !s.streamsEnabled(w) {
-		return
-	}
-	tc, err := s.Streams.Task(r.Context(), runID)
+	tc, err := s.Streams.Task(r.Context(), r.PathValue("id"))
 	if errors.Is(err, streams.ErrNotStreamsRun) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return

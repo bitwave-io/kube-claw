@@ -73,6 +73,10 @@ func main() {
 	sctx, scancel := context.WithTimeout(context.Background(), 15*time.Second)
 	sess.loadStreamsAccess(sctx)
 	scancel()
+	// A queue work item may have a discussion thread the agent can use.
+	tctx, tcancel := context.WithTimeout(context.Background(), 20*time.Second)
+	sess.loadTaskThread(tctx)
+	tcancel()
 	// For a Slack session, let a running turn claim messages that arrive mid-turn
 	// (interrupts): the model sees them immediately instead of after it finishes.
 	sessionID := os.Getenv("CLAW_SESSION_ID")

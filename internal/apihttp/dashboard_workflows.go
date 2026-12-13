@@ -350,7 +350,7 @@ Copy these now — the key and signing secret are never shown again.</div></div>
 {{if .Connected}}<div class="callout callout-ok">{{icon "check"}}<div class=callout-body><div class=callout-title>Connected to Streams: {{.ConnectedTo}}</div>
 No credential needed. The agent you pick below works the queue as itself. In Streams, open your stream's <b>settings → Agent access</b> and add that agent, then find its streams here.</div></div>
 {{else}}<div class=callout>{{icon "info"}}<div class=callout-body><div class=callout-title>Connect a Streams agent</div>
-In Streams, open <b>Agents</b>, pick (or create) the agent that should do this work and create a credential for it.
+In Streams, open <b>Agents</b>, pick (or create) the agent that should do this work and create a credential for it with <code>work:read work:claim work:submit</code>, plus <code>conversations:read messages:write</code> if agents should use each work item's discussion thread.
 Then open your stream's <b>settings → Agent access</b> and add that agent. The agent's <b>kube-claw</b> tab in Streams walks through it.</div></div>{{end}}
 <div class=form-grid>
 {{if .Connected}}<details class="disclosure span-2"><summary>Use a pasted credential instead</summary><div class="disclosure-body form-grid">{{end}}

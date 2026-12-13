@@ -89,6 +89,12 @@ func dashboardServer(t *testing.T) *Server {
 			LastError: "streams: HTTP 403 (forbidden)"}); e != nil {
 			return e
 		}
+		if e := tx.SetStreamBindingPause("sb-1", &store.StreamPause{By: "Maya", At: now.Format(time.RFC3339), Reason: "Checking <u>results</u>"}); e != nil {
+			return e
+		}
+		if e := tx.SetStreamBindingThreadNote("sb-1", "task threads are off for this binding"); e != nil {
+			return e
+		}
 		for i, st := range []string{store.StreamTaskClaimed, store.StreamTaskSubmitted, store.StreamTaskReleased, store.StreamTaskFailed, store.StreamTaskLost} {
 			if e := tx.CreateStreamTask(store.StreamTask{RunID: fmt.Sprintf("run-s%d", i), BindingID: "sb-1",
 				ItemID: fmt.Sprintf("work_%d", i), Title: "Map <i>AAPL</i>", Status: st, Generation: i + 1,
@@ -147,6 +153,12 @@ func TestDashboardPagesRender(t *testing.T) {
 	}
 	if !strings.Contains(sb, "bad &lt;script&gt;") {
 		t.Fatal("streams page should show the (escaped) error message")
+	}
+	// A stream paused in Streams reads as a state with who/why, not an error.
+	for _, want := range []string{"paused in Streams", "Paused in Streams", "by Maya", "Checking &lt;u&gt;results&lt;/u&gt;", "Task threads not in use"} {
+		if !strings.Contains(sb, want) {
+			t.Fatalf("streams page should show %q", want)
+		}
 	}
 	if strings.Contains(sb, "Streams integration is off") || !strings.Contains(sb, "ticker-mapping") {
 		t.Fatal("streams page with the dispatcher wired should list bindings without the disabled callout")

@@ -361,6 +361,12 @@ type Tx interface {
 	// SetStreamBindingStatus records the dispatcher's last poll time and error
 	// without touching the operator-owned columns.
 	SetStreamBindingStatus(id, lastPollAt, lastError string) error
+	// SetStreamBindingPause records the stream's pause as Streams reports it
+	// (nil = not paused). Only the dispatcher and binding verification write it.
+	SetStreamBindingPause(id string, pause *StreamPause) error
+	// SetStreamBindingThreadNote records a standing note about task threads
+	// ("" clears it), e.g. that the credential lacks the thread scopes.
+	SetStreamBindingThreadNote(id, note string) error
 
 	// CreateStreamTask records a claimed work item and the run serving it.
 	CreateStreamTask(t StreamTask) error
@@ -479,9 +485,25 @@ type StreamBinding struct {
 	Enabled        bool   `json:"enabled"`
 	LastPollAt     string `json:"lastPollAt,omitempty"`
 	LastError      string `json:"lastError,omitempty"`
-	CreatedBy      string `json:"createdBy,omitempty"`
-	CreatedAt      string `json:"createdAt"`
-	UpdatedAt      string `json:"updatedAt"`
+	// StreamPaused: the stream itself is paused in Streams (distinct from
+	// Enabled, which is kube-claw's own pause). Nothing is claimed until it is
+	// resumed there; in-flight items keep their leases and can still submit.
+	StreamPaused bool         `json:"streamPaused"`
+	StreamPause  *StreamPause `json:"streamPause,omitempty"`
+	// ThreadNote explains why task threads aren't in use ("" = no problem seen).
+	ThreadNote string `json:"threadNote,omitempty"`
+	CreatedBy  string `json:"createdBy,omitempty"`
+	CreatedAt  string `json:"createdAt"`
+	UpdatedAt  string `json:"updatedAt"`
+}
+
+// StreamPause is who paused a Streams stream, when and why, as last read from
+// Streams. SeenAt is when kube-claw first saw it paused.
+type StreamPause struct {
+	By     string `json:"by,omitempty"`
+	At     string `json:"at,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	SeenAt string `json:"seenAt,omitempty"`
 }
 
 // StreamTask is one claimed Streams work item and the run serving it. The
@@ -500,6 +522,7 @@ type StreamTask struct {
 	LeaseExpiresAt  string `json:"leaseExpiresAt,omitempty"`
 	LeaseSeconds    int    `json:"leaseSeconds"`
 	OutputSchema    string `json:"outputSchema,omitempty"` // pinned item contract (JSON)
+	ThreadID        string `json:"threadId,omitempty"`     // the item's Streams discussion thread (opaque)
 	Outcome         string `json:"outcome,omitempty"`
 	Error           string `json:"error,omitempty"`
 	CreatedAt       string `json:"createdAt"`

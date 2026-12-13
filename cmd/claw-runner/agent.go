@@ -82,7 +82,11 @@ type agentSession struct {
 	// submitNudged marks the one reminder given if a turn ends without a result.
 	taskMode      bool
 	taskSubmitted bool
+	taskLost      bool // the reservation is gone (lease lost): nothing can be submitted
 	submitNudged  bool
+	// thread is the work item's Streams discussion thread, when the run can
+	// use it (see task.go); nil otherwise.
+	thread *taskThread
 
 	// harness, when set, runs each turn with an external coding harness (Claude
 	// Code) instead of the built-in tool loop below. See harness.go.
@@ -191,6 +195,17 @@ func (s *agentSession) isTaskSubmitted() bool {
 }
 
 func (s *agentSession) setTaskSubmitted() { s.mu.Lock(); s.taskSubmitted = true; s.mu.Unlock() }
+
+// setTaskLost records that the work item's reservation is gone: no result can
+// be recorded any more, so the agent isn't nudged to submit one.
+func (s *agentSession) setTaskLost() { s.mu.Lock(); s.taskLost = true; s.mu.Unlock() }
+
+// taskDone reports whether the work item needs no (further) submit_result.
+func (s *agentSession) taskDone() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.taskSubmitted || s.taskLost
+}
 
 // takeExtraRuns returns (and clears) the runs claimed during the last turn.
 func (s *agentSession) takeExtraRuns() []string {
@@ -760,7 +775,7 @@ func (s *agentSession) turn(ctx context.Context, userText string) (string, error
 		}
 		// A queue task that ends without recording a result gets ONE reminder;
 		// after that the controller settles it (retry or route to a human).
-		if s.taskMode && !s.isTaskSubmitted() && !s.submitNudged {
+		if s.taskMode && !s.taskDone() && !s.submitNudged {
 			s.submitNudged = true
 			s.messages = append(s.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(submitNudge)))
 			startWatcher()
@@ -877,6 +892,23 @@ func (s *agentSession) dispatchTool(ctx context.Context, name string, raw []byte
 		_ = json.Unmarshal(raw, &in)
 		s.setStep("Submitting the result to Streams…")
 		return s.submitResult(ctx, in.Output, in.Outcome)
+	case "post_update":
+		var in struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Posting an update to the work item's thread…")
+		return s.postUpdate(ctx, in.Text)
+	case "ask_question":
+		var in struct {
+			Question string `json:"question"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		s.setStep("Asking in the work item's thread and waiting for a reply…")
+		return s.askQuestion(ctx, in.Question)
+	case "read_thread":
+		s.setStep("Reading the work item's thread…")
+		return s.readThread(ctx)
 	default: // bash
 		var in struct {
 			Command string `json:"command"`
