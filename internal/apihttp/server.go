@@ -183,6 +183,8 @@ func (s *Server) agentHandler() http.Handler {
 	// The run's own short-lived Streams agent token (run-token gated, exact
 	// run match; DESIGN.md §30.5).
 	mux.HandleFunc("POST /v1/runs/{id}/streams/token", s.runStreamsToken)
+	mux.HandleFunc("GET /v1/runs/{id}/task/thread", s.getTaskThread)
+	mux.HandleFunc("POST /v1/runs/{id}/task/thread", s.postTaskThread)
 	// Session (warm-pod) routes.
 	mux.HandleFunc("GET /v1/sessions/{id}/history", s.sessionHistory)
 	mux.HandleFunc("POST /v1/sessions/{id}/claim-next", s.claimNextTurn)
@@ -679,6 +681,13 @@ func (s *Server) postProgress(w http.ResponseWriter, r *http.Request) {
 	}
 	if cid := connector.SourceConnectorID(run.Source); cid != "" {
 		s.deliverToConnector(cid, run, "progress", req.Text)
+	}
+	// A Streams work item's progress also goes to its task thread, when it
+	// has one the binding's credential can post to (best-effort).
+	if s.Streams != nil && streams.SourceBindingID(run.Source) != "" {
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		s.Streams.PostProgress(pctx, id, req.Text)
+		cancel()
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "posted"})
 }

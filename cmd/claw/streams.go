@@ -70,7 +70,7 @@ func newStreamsCmd() *cobra.Command {
 			RunE: func(_ *cobra.Command, args []string) error {
 				return apiPrint(http.MethodGet, "/v1/streams/bindings/"+args[0]+"/tasks")
 			}},
-		&cobra.Command{Use: "pause ID", Short: "Stop claiming new items (in-flight runs finish)", Args: cobra.ExactArgs(1), RunE: setEnabled(false)},
+		&cobra.Command{Use: "pause ID", Short: "Stop this binding claiming new items (in-flight runs finish). A stream paused in Streams shows as streamPaused", Args: cobra.ExactArgs(1), RunE: setEnabled(false)},
 		&cobra.Command{Use: "resume ID", Short: "Resume claiming", Args: cobra.ExactArgs(1), RunE: setEnabled(true)},
 		&cobra.Command{Use: "poll ID", Short: "Poll the queue now", Args: cobra.ExactArgs(1),
 			RunE: func(_ *cobra.Command, args []string) error {

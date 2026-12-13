@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -11,6 +12,10 @@ import (
 const bindingCols = `id, name, base_url, stream_id, stream_name, workspace_id, client_id, secret_cipher, agent_ns, agent_name,
 	instructions, max_concurrency, poll_seconds, max_attempts, timeout_minutes, enabled, last_poll_at, last_error,
 	created_at, updated_at, created_by, auth_mode`
+
+// bindingReadCols adds the dispatcher-owned columns, which SetStreamBinding
+// never writes (so an operator edit can't overwrite a pause the dispatcher saw).
+const bindingReadCols = bindingCols + `, stream_pause, thread_note`
 
 // SetStreamBinding creates or replaces a Streams binding.
 func (t *tx) SetStreamBinding(b store.StreamBinding) error {
@@ -41,14 +46,21 @@ func (t *tx) SetStreamBinding(b store.StreamBinding) error {
 
 func scanBinding(s interface{ Scan(...any) error }) (store.StreamBinding, error) {
 	var b store.StreamBinding
-	var sname, ws, cid, instr, lastPoll, lastErr, createdBy, authMode sql.NullString
+	var sname, ws, cid, instr, lastPoll, lastErr, createdBy, authMode, pause, threadNote sql.NullString
 	var enabled int
 	err := s.Scan(&b.ID, &b.Name, &b.BaseURL, &b.StreamID, &sname, &ws, &cid, &b.SecretCiphertext,
 		&b.AgentNamespace, &b.AgentName, &instr, &b.MaxConcurrency, &b.PollSeconds, &b.MaxAttempts,
-		&b.TimeoutMinutes, &enabled, &lastPoll, &lastErr, &b.CreatedAt, &b.UpdatedAt, &createdBy, &authMode)
+		&b.TimeoutMinutes, &enabled, &lastPoll, &lastErr, &b.CreatedAt, &b.UpdatedAt, &createdBy, &authMode, &pause, &threadNote)
 	if err != nil {
 		return b, err
 	}
+	if pause.String != "" {
+		var p store.StreamPause
+		if json.Unmarshal([]byte(pause.String), &p) == nil {
+			b.StreamPaused, b.StreamPause = true, &p
+		}
+	}
+	b.ThreadNote = threadNote.String
 	b.StreamName, b.WorkspaceID, b.ClientID, b.Instructions = sname.String, ws.String, cid.String, instr.String
 	b.LastPollAt, b.LastError, b.CreatedBy = lastPoll.String, lastErr.String, createdBy.String
 	b.AuthMode = authMode.String
@@ -58,7 +70,7 @@ func scanBinding(s interface{ Scan(...any) error }) (store.StreamBinding, error)
 
 // GetStreamBinding returns a binding by id.
 func (t *tx) GetStreamBinding(id string) (store.StreamBinding, error) {
-	b, err := scanBinding(t.tx.QueryRow(`SELECT `+bindingCols+` FROM stream_bindings WHERE id=?`, id))
+	b, err := scanBinding(t.tx.QueryRow(`SELECT `+bindingReadCols+` FROM stream_bindings WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.StreamBinding{}, store.ErrNotFound
 	}
@@ -67,7 +79,7 @@ func (t *tx) GetStreamBinding(id string) (store.StreamBinding, error) {
 
 // ListStreamBindings returns all bindings, newest first.
 func (t *tx) ListStreamBindings() ([]store.StreamBinding, error) {
-	rows, err := t.tx.Query(`SELECT ` + bindingCols + ` FROM stream_bindings ORDER BY created_at DESC`)
+	rows, err := t.tx.Query(`SELECT ` + bindingReadCols + ` FROM stream_bindings ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +113,28 @@ func (t *tx) SetStreamBindingStatus(id, lastPollAt, lastError string) error {
 	return err
 }
 
+// SetStreamBindingPause records the stream's pause (nil = not paused).
+func (t *tx) SetStreamBindingPause(id string, pause *store.StreamPause) error {
+	var v any
+	if pause != nil {
+		raw, err := json.Marshal(pause)
+		if err != nil {
+			return err
+		}
+		v = string(raw)
+	}
+	_, err := t.tx.Exec(`UPDATE stream_bindings SET stream_pause=? WHERE id=?`, v, id)
+	return err
+}
+
+// SetStreamBindingThreadNote records a standing note about task threads.
+func (t *tx) SetStreamBindingThreadNote(id, note string) error {
+	_, err := t.tx.Exec(`UPDATE stream_bindings SET thread_note=? WHERE id=?`, note, id)
+	return err
+}
+
 const streamTaskCols = `run_id, binding_id, item_id, title, external_key, status, lease_cipher, generation,
-	lease_expires_at, lease_seconds, output_schema, outcome, error, created_at, updated_at`
+	lease_expires_at, lease_seconds, output_schema, outcome, error, created_at, updated_at, thread_id`
 
 // CreateStreamTask records a claimed item and its run.
 func (t *tx) CreateStreamTask(st store.StreamTask) error {
@@ -111,9 +143,9 @@ func (t *tx) CreateStreamTask(st store.StreamTask) error {
 		st.CreatedAt = now
 	}
 	st.UpdatedAt = now
-	_, err := t.tx.Exec(`INSERT INTO stream_tasks (`+streamTaskCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := t.tx.Exec(`INSERT INTO stream_tasks (`+streamTaskCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		st.RunID, st.BindingID, st.ItemID, st.Title, st.ExternalKey, st.Status, st.LeaseCiphertext, st.Generation,
-		st.LeaseExpiresAt, st.LeaseSeconds, st.OutputSchema, st.Outcome, st.Error, st.CreatedAt, st.UpdatedAt)
+		st.LeaseExpiresAt, st.LeaseSeconds, st.OutputSchema, st.Outcome, st.Error, st.CreatedAt, st.UpdatedAt, st.ThreadID)
 	if err != nil {
 		return fmt.Errorf("create stream task: %w", err)
 	}
@@ -122,14 +154,15 @@ func (t *tx) CreateStreamTask(st store.StreamTask) error {
 
 func scanStreamTask(s interface{ Scan(...any) error }) (store.StreamTask, error) {
 	var st store.StreamTask
-	var title, ext, leaseExp, schema, outcome, errStr sql.NullString
+	var title, ext, leaseExp, schema, outcome, errStr, thread sql.NullString
 	err := s.Scan(&st.RunID, &st.BindingID, &st.ItemID, &title, &ext, &st.Status, &st.LeaseCiphertext,
-		&st.Generation, &leaseExp, &st.LeaseSeconds, &schema, &outcome, &errStr, &st.CreatedAt, &st.UpdatedAt)
+		&st.Generation, &leaseExp, &st.LeaseSeconds, &schema, &outcome, &errStr, &st.CreatedAt, &st.UpdatedAt, &thread)
 	if err != nil {
 		return st, err
 	}
 	st.Title, st.ExternalKey, st.LeaseExpiresAt = title.String, ext.String, leaseExp.String
 	st.OutputSchema, st.Outcome, st.Error = schema.String, outcome.String, errStr.String
+	st.ThreadID = thread.String
 	return st, nil
 }
 

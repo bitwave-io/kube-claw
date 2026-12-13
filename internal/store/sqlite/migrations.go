@@ -27,6 +27,11 @@ var additiveColumns = []string{
 	`ALTER TABLE connectors ADD COLUMN created_by TEXT`,
 	// '' = pasted credential; 'runtime' = tokens minted by the Streams connection.
 	`ALTER TABLE stream_bindings ADD COLUMN auth_mode TEXT`,
+	// Streams: the stream's pause as last seen (JSON, NULL = not paused), a
+	// standing note about task threads on the binding, and each task's thread.
+	`ALTER TABLE stream_bindings ADD COLUMN stream_pause TEXT`,
+	`ALTER TABLE stream_bindings ADD COLUMN thread_note TEXT`,
+	`ALTER TABLE stream_tasks ADD COLUMN thread_id TEXT`,
 }
 
 // migrations is the ordered list of schema statements (DESIGN.md §7). All are
@@ -344,7 +349,9 @@ var migrations = []string{
 		created_at      TEXT NOT NULL,
 		updated_at      TEXT NOT NULL,
 		created_by      TEXT,
-		auth_mode       TEXT
+		auth_mode       TEXT,
+		stream_pause    TEXT,
+		thread_note     TEXT
 	);`,
 	// The install's federated Streams runtime connection (DESIGN.md §30) — a
 	// single row, and no secret: Streams trusts this install's OIDC issuer.
@@ -419,7 +426,8 @@ var migrations = []string{
 		outcome          TEXT,
 		error            TEXT,
 		created_at       TEXT NOT NULL,
-		updated_at       TEXT NOT NULL
+		updated_at       TEXT NOT NULL,
+		thread_id        TEXT
 	);`,
 	`CREATE INDEX IF NOT EXISTS stream_tasks_by_binding ON stream_tasks(binding_id, status);`,
 	// Agent-private secrets (DESIGN.md §29): one agent's own credentials, kept

@@ -362,8 +362,10 @@ result. Empty queue = no pods.
 
 1. In Streams, open **Agents**, pick (or create) an agent and **create a
    credential** for it (client credentials with `work:read work:claim
-   work:submit` — the defaults). Then open the stream's **settings → Agent
-   access** and add the agent. The agent's **kube-claw** tab in Streams shows
+   work:submit`, plus `conversations:read messages:write` so the agent can use
+   each work item's discussion thread — without them it works as before, with
+   no thread). Then open the stream's **settings → Agent access** and add the
+   agent. The agent's **kube-claw** tab in Streams shows
    these steps.
 2. In kube-claw, go to **Workflows → New workflow → From a Streams queue**, paste
    the client ID and secret, and click **Find streams** — kube-claw lists the
@@ -385,7 +387,16 @@ sees schema errors and can fix them). The controller holds the Streams credentia
 and lease token; the pod never does. A run that ends without a result is
 released for another attempt; after `--max-attempts` (default 3) it's submitted
 with `outcome: "failed"` — add a `failed → manual` outcome override in Streams to
-route those to a human. Design: DESIGN.md §25.
+route those to a human. When the work item has a discussion thread (task threads
+on in Streams, and the thread scopes above), the agent can also post progress
+there and ask a question and wait for a person's reply.
+
+Streams rate-limits each credential (work commands and thread posts per
+minute); kube-claw waits out a `429` for every binding using that credential,
+renewing in-flight leases before claiming more. A stream paused in Streams shows
+as **paused in Streams** on the binding: nothing new is claimed until it is
+resumed there (kube-claw checks about once a minute), and in-flight items finish
+normally. Design: DESIGN.md §25.
 
 ### Connecting the install to Streams (no pasted credentials)
 

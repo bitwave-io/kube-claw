@@ -1207,7 +1207,15 @@ streams`, `/v1/streams/bindings`) connects one Streams stream to one agent:
 | `enabled` | pause stops claiming; in-flight runs finish |
 
 The Streams agent needs `work:read work:claim work:submit` and an explicit grant
-on the stream (`agentIds`).
+on the stream (`agentIds`). Adding `conversations:read messages:write` lets runs
+use each work item's discussion thread (§25.4); without them, or when Streams
+has task threads off (items carry no `threadId`), runs work as before and the
+binding carries one standing note (`threadNote`, shown on `/ui/streams`).
+
+Dispatcher-owned state on the binding, never written by an operator edit:
+`lastPollAt`/`lastError`, `streamPaused` + `streamPause {by, at, reason,
+seenAt}` (the stream is paused **in Streams** — distinct from `enabled`), and
+`threadNote`.
 
 ### 25.3 Dispatcher loop (every 5s, per binding)
 
@@ -1216,11 +1224,13 @@ on the stream (`agentIds`).
      remains. A refused renew (`stale_lease`/`not_found`/`forbidden`: expired
      while the controller was down, grant revoked, item deleted) marks the task
      `lost`, fails the run, and deletes its Job — someone else may already own
-     the item.
+     the item. (Streams reports every expired, replaced or foreign
+     reservation as `stale_lease`; there is no separate `lease_expired`.)
    - run Succeeded/Failed **without** a submitted result → **settle**: below
      `maxAttempts`, `item.release` (back to the queue for any worker); at
      `maxAttempts`, `item.submit` with `outcome: "failed"` and an explanatory
-     output (`{error, attempts, runId, agentOutput}`). If the output schema
+     output (`{error, attempts, runId, agentOutput}`; `agentOutput` is the
+     run's last output that is not a progress heartbeat). If the output schema
      rejects that payload, release instead (recorded on the task).
 2. **Claim** while `inFlight < maxConcurrency` and the poll is due: `item.claim`
    (claim-next) with a fresh idempotency key, retried once with the *same* key
@@ -1228,10 +1238,43 @@ on the stream (`agentIds`).
    second item). Each claim becomes, in one store transaction, a Pending run
    (`Source {"trigger":"streams","binding","stream","item"}`, `Input` = the
    rendered task prompt) and a `stream_tasks` row holding the AEAD lease token
-   (AD `claw-streams-lease`). If recording fails the lease is released.
+   (AD `claw-streams-lease`) and the item's `threadId` (opaque; never built
+   from the ids). If recording fails the lease is released.
 
 State lives in SQLite, so a controller restart resumes renewals and settlement.
 A per-task lock serializes the dispatcher with the agent's submit callback.
+
+**Rate limits.** Streams budgets agent traffic per credential in a fixed
+one-minute window — work commands (claim, renew, release, submit; 300/min by
+default) and thread posts (120/min) separately; reads are free — and answers
+`429 rate_limited` with `Retry-After`. A refused call has no effect and is not
+charged. The controller keeps **one client per credential** (bindings that share
+a credential share its token cache and its rate-limit state; bindings that act
+through the runtime connection, §30.4, share one per agent and workspace). On a 429 the
+client records `Retry-After` for that budget and refuses further calls of that
+kind locally, without a request, until it passes — so one binding's 429 holds
+back every binding on that credential. Claims wait at least `Retry-After`
+(shown as the binding's status); renew, release and submit are retried on later
+ticks once the delay has passed. Because each tick reconciles in-flight tasks
+before claiming, renewals take the budget first.
+
+A renew can still be starved: a 429 may carry a delay of up to the rest of the
+minute, longer than what is left of a short lease. If the retry can't land
+before the lease ends, the task is noted (`lease renewal rate-limited by
+Streams: …`); if the lease then runs out while renewals are still refused, the
+task is marked `lost` and its run stopped, exactly as for a `stale_lease` — it
+never lapses silently. Leases longer than two minutes leave room for one
+refused renew at half-life.
+
+**Paused streams.** A stream an editor paused in Streams refuses every claim
+with `409 stream_paused` (and the refused claim is still charged). That is a
+state, not an error: the binding records `streamPause` from the stream
+(`paused`, `pause.actor/at/reason`), clears `lastError`, and stops claiming.
+While paused it re-reads the stream (`GET /api/work`, free) at most once per
+`max(60s, pollSeconds)` instead of claiming, and resumes claiming on the tick
+after Streams reports it unpaused. Renew, release and submit are unaffected, so
+in-flight items finish normally. Binding creation and verification read the same
+fields.
 
 ### 25.4 Task mode in the runner
 
@@ -1243,15 +1286,53 @@ The engine launches a Streams run with `CLAW_TRIGGER=streams` and
 - offers `bash`, `request_secret`, `publish_document`, `list_documents`, and
   **`submit_result(output, outcome?)`** — the chat-only tools (schedules,
   secret registration, announce channel, per-thread model switch) are dropped;
-- gets one reminder if it ends without submitting; after that the dispatcher
-  settles the item.
+- gets one reminder if it ends without submitting (none once the reservation
+  is known lost); after that the dispatcher settles the item.
 
 `submit_result` posts to `POST /v1/runs/{id}/task/submit` (agent listener,
 exact run-token match). The **controller** decrypts the lease and calls
-`item.submit`; Streams schema errors (`invalid_work`, with the validator message) come back verbatim so the
-agent can fix its output and retry. The pod never sees the binding's Streams
-credential or the lease token (a pod of an agent linked through the runtime
-connection does hold its own short-lived agent token, see §30.5). A JSON-encoded string result (`"{\"a\":1}"`) is unwrapped.
+`item.submit` with an idempotency key derived from the output, so resending the
+same output replays one submission. Errors come back as `{error, code,
+retryAfter?}` and the tool tells the model what to do:
+
+| Streams answer | Callback | The agent is told |
+| --- | --- | --- |
+| `invalid_work` (schema/payload validation), `request_too_large` | 422 `invalid_output` + validator message | fix the output and call again |
+| `429 rate_limited` | 429 `rate_limited` + `Retry-After` | (waited out by the runner when ≤60s, 20s under a harness, resending the same body) wait N seconds, resend exactly the same output |
+| `stale_lease`, `not_found`, task no longer `claimed` | 410 `reservation_lost` | the reservation is gone: stop, no more submits |
+| already submitted | 409 `already_submitted` | finish with a summary |
+| any other refusal / transport error | 502 | not your output's fault: retry once, then end |
+
+The pod never sees the binding's Streams credential or the lease token (a pod
+of an agent linked through the runtime connection does hold its own short-lived
+agent token, see §30.5). A JSON-encoded string result (`"{\"a\":1}"`) is
+unwrapped.
+
+**Task threads.** With task threads on in Streams, each item carries a
+`threadId`; posting needs `messages:write`, reading `conversations:read`, and
+the stream grant. The runner asks `GET /v1/runs/{id}/task` at start; the
+controller probes the thread (one free read) and answers `thread: {available,
+reason}`. A missing scope (`403 insufficient_scope`) is remembered per
+credential for ten minutes and recorded once on the binding (`threadNote` +
+audit `streams.threads_unavailable`); the run just works without a thread. When
+available the runner adds three tools and swaps the persona's "don't ask"
+sentence for one that allows a question:
+
+- `post_update(text)` and `ask_question(question)` →
+  `POST /v1/runs/{id}/task/thread {body, key}`; the controller masks known
+  secrets (as for every outgoing sink) and posts with idempotency key
+  `kc-<run>-<key>` (the runner's key is a hash of the text, so a retry never
+  posts twice). `ask_question` then polls the thread every 5s (reads are free)
+  for a message from a person after the question, up to 2 minutes (45s under a
+  harness); calling it again with the same question keeps waiting without
+  reposting — the `request_secret` pattern.
+- `read_thread()` → `GET /v1/runs/{id}/task/thread?after=<cursor>`, returning
+  only messages since the last read.
+
+The progress heartbeat (`POST /v1/runs/{id}/progress`) of a Streams run is also
+posted to its thread, best-effort (skipped without a thread, without the
+scopes, or when rate-limited). Thread posts count against the credential's
+message budget (120/min by default) and share the same 429 handling.
 
 ### 25.5 Security notes
 
@@ -1266,7 +1347,9 @@ connection does hold its own short-lived agent token, see §30.5). A JSON-encode
   reaches the agent exactly like a Slack message does, inside the same sandbox
   (NetworkPolicy, non-root, secrets gated by grants).
 - Binding management is admin-only (admin listener); the agent listener only
-  exposes the run-scoped submit/task callbacks.
+  exposes the run-scoped submit/task/thread callbacks.
+- Thread messages are untrusted input exactly like the task input: whoever can
+  post to the stream's threads can talk to the agent mid-run.
 - The Streams client refuses redirects and cookies, caps responses at 8 MiB,
   and keeps error bodies only for validation codes the agent can act on.
 
@@ -1276,6 +1359,9 @@ connection does hold its own short-lived agent token, see §30.5). A JSON-encode
   the pickup token): instant pickup instead of ≤`pollSeconds` latency. Needs a
   public path on the intake listener + ingress.
 - **SSE wakeups** (`GET /api/work/live`) as a cheaper alternative to polling.
+  It would also deliver `changed` on pause/resume (replacing the once-a-minute
+  re-read of a paused stream) and `thread` events (replacing `ask_question`'s
+  5s polling).
 - **Warm task pods** (one pod working several items sequentially) — today each
   item is a fresh Job, which is the right isolation default.
 - Per-binding model override and Slack notifications for failed items.
