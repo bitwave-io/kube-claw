@@ -653,15 +653,16 @@ func deriveCloudImage(runnerImage, cloud, version string) string {
 	// updates from the signed manifest) identifies the RUNNER image only — that
 	// digest does not exist in the kube-claw-<cloud> repo, so the derived ref
 	// would be unpullable. When the runner ref is digest-pinned, drop the digest
-	// and re-pin the sibling to the shared release TAG (version), which the cloud
-	// images are published under alongside the runner.
+	// and re-pin the sibling to the shared release TAG, which the cloud images are
+	// published under alongside the runner. The binary's version is the git tag
+	// ("v0.8.3") but CI publishes image tags without the "v" ("0.8.3").
 	repo, _, pinned := strings.Cut(runnerImage, "@")
 	if pinned {
 		name := strings.SplitN(repo, ":", 2)[0] // strip any tag on the repo part
 		if version == "" {
 			return "" // no tag to fall back to → caller logs a skip
 		}
-		return strings.Replace(name, marker, "kube-claw-"+cloud, 1) + ":" + version
+		return strings.Replace(name, marker, "kube-claw-"+cloud, 1) + ":" + strings.TrimPrefix(version, "v")
 	}
 	return strings.Replace(runnerImage, marker, "kube-claw-"+cloud, 1)
 }

@@ -60,11 +60,14 @@ func TestDeriveCloudImage(t *testing.T) {
 		// No recognizable runner component → can't derive.
 		{"some/other-image:tag", "gcloud", "v9", ""},
 		// Finding #8: a DIGEST-pinned runner ref must NOT carry its digest across
-		// repos. Re-pin the sibling to the release version tag instead.
+		// repos. Re-pin the sibling to the release image tag instead, which has
+		// no "v" (CI publishes 0.6.0 for git tag v0.6.0).
 		{"docker.io/bitwavecode/kube-claw-runner@sha256:bbb", "gcloud", "v0.6.0",
-			"docker.io/bitwavecode/kube-claw-gcloud:v0.6.0"},
+			"docker.io/bitwavecode/kube-claw-gcloud:0.6.0"},
 		{"docker.io/bitwavecode/kube-claw-runner@sha256:bbb", "aws", "v0.6.0",
-			"docker.io/bitwavecode/kube-claw-aws:v0.6.0"},
+			"docker.io/bitwavecode/kube-claw-aws:0.6.0"},
+		{"docker.io/bitwavecode/kube-claw-runner@sha256:bbb", "coding", "0.6.0",
+			"docker.io/bitwavecode/kube-claw-coding:0.6.0"},
 		// Digest-pinned but no version to fall back to → skip (caller logs it),
 		// rather than emit an unpullable cross-repo digest.
 		{"docker.io/bitwavecode/kube-claw-runner@sha256:bbb", "gcloud", "", ""},
