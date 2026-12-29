@@ -149,6 +149,8 @@ pod) and nothing else. It is never an environment variable of the agent's shell:
 - `glab` and `gh` are thin wrappers that put the token into the environment of
   that one process, and refuse to when the command targets any other host — a
   clone of some other server, `--hostname`, `-R host/owner/repo`, a URL.
+  They also refuse to approve a merge or pull request (`glab mr approve`,
+  `gh pr review --approve`, and the same calls through `glab api` / `gh api`).
 - `acli` is logged in from the file the first time it is used, token on stdin.
 
 The host a token goes to comes only from the secret itself. It cannot be changed
@@ -175,7 +177,9 @@ or prompt-injected agent can get around them. Do not rely on them alone.
   ephemeral — and, if you enable it, the agent egress policy
   (`CLAW_RESTRICT_AGENT_EGRESS=true`). A self-managed GitLab on a private
   address is blocked by that policy, since it denies private ranges.
-- **Review.** The agent opens merge requests; it is told never to merge them.
+- **Review.** The agent opens merge requests; it is told never to merge or
+  approve them. Make its approval worthless on the server too: an approval rule
+  that names the people who may approve, and does not include its account.
 
 A repository the agent clones is untrusted input: its code, its README and its
 issue text can all carry instructions. That is the reason for narrow tokens.

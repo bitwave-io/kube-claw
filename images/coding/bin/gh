@@ -8,6 +8,7 @@ self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || self="${BASH_SOURCE[0]}
 
 real="${CLAW_REAL_GH:-/usr/bin/gh}"
 refuse_token_print gh "$@"
+refuse_approve gh "$@"
 
 if token="$(claw_cred github token)"; then
   host="$(claw_cred github host)"

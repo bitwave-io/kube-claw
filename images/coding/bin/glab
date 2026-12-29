@@ -8,6 +8,7 @@ self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || self="${BASH_SOURCE[0]}
 
 real="${CLAW_REAL_GLAB:-/usr/bin/glab}"
 refuse_token_print glab "$@"
+refuse_approve glab "$@"
 
 if token="$(claw_cred gitlab token)"; then
   host="$(claw_cred gitlab host)"

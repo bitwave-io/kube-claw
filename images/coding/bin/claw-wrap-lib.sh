@@ -109,3 +109,61 @@ refuse_token_print() {
       ;;
   esac
 }
+
+# refuse_approve <cli> <args…> — exit if the invocation would approve a merge
+# or pull request. The agent opens them and reviews them; a human approves.
+#
+# It lives in the wrapper, not the PreToolUse hook, because the wrapper sees the
+# real argv however the shell command was put together, and it is the only place
+# the token is attached. It is still a guardrail (a request body read from a
+# file or stdin is not inspected): the boundary is an approval rule on the code
+# host that does not count this account.
+refuse_approve() {
+  local cli="$1" a first="" api="" graphql="" hit=""
+  shift
+  for a in "$@"; do
+    case "$a" in -*) continue ;; esac
+    first="$a"
+    break
+  done
+  case "$cli:$first" in
+    glab:mr | glab:merge-request | glab:mergerequest)
+      # `glab mr approve`, wherever the flags sit.
+      for a in "$@"; do [ "$a" = approve ] && hit=1; done
+      ;;
+    gh:pr)
+      # `gh pr review --approve` / `-a`, alone or leading a short-flag cluster.
+      # Only for `review`: elsewhere -a is an assignee (`gh pr create -a @me`).
+      local review=""
+      for a in "$@"; do [ "$a" = review ] && review=1; done
+      for a in "$@"; do
+        [ -n "$review" ] || break
+        case "$a" in --approve | --approve=* | -a* | -[cr]a* | -[cr][cr]a*) hit=1 ;; esac
+      done
+      ;;
+    glab:api | gh:api) api=1 ;;
+  esac
+  if [ -n "$api" ]; then
+    for a in "$@"; do [ "$a" = graphql ] && graphql=1; done
+    for a in "$@"; do
+      case "$cli" in
+        glab)
+          # POST …/merge_requests/:iid/approve (reads use …/approvals).
+          case "$a" in */approve | */approve\?*) hit=1 ;; esac
+          if [ -n "$graphql" ]; then
+            case "$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')" in *mutation*approv*) hit=1 ;; esac
+          fi
+          ;;
+        gh)
+          # A review with event APPROVE, over REST or GraphQL. Not APPROVED:
+          # that is the state a read filters on.
+          printf '%s' "$a" | grep -q -E 'APPROVE($|[^D])' && hit=1
+          ;;
+      esac
+    done
+  fi
+  if [ -n "$hit" ]; then
+    echo "claw: approving a merge/pull request is blocked in this image. Report your findings instead; a person approves." >&2
+    exit 1
+  fi
+}

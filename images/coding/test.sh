@@ -271,6 +271,47 @@ rm -f "$sec/github-token.json"
 if (cd "$tmp" && "$bin/gh" auth token >/dev/null 2>&1); then fail "gh auth token was not refused"; else pass "gh auth token is refused"; fi
 if (cd "$tmp" && "$bin/glab" auth status --show-token >/dev/null 2>&1); then fail "glab --show-token was not refused"; else pass "glab auth status --show-token is refused"; fi
 
+# Approving is a person's job: the wrappers refuse it before the real CLI runs.
+refused() { # <cli> args…
+  local cli="$1"
+  shift
+  if (cd "$tmp" && "$bin/$cli" "$@" >/dev/null 2>"$tmp/wrap.err"); then fail "$cli $* was not refused"; else
+    if grep -q 'approving a merge/pull request is blocked' "$tmp/wrap.err"; then pass "refused: $cli $*"; else fail "$cli $* failed for another reason: $(cat "$tmp/wrap.err")"; fi
+  fi
+}
+runs() { # <cli> args…
+  local cli="$1"
+  shift
+  if (cd "$tmp" && "$bin/$cli" "$@" >/dev/null 2>&1); then pass "runs: $cli $*"; else fail "$cli $* was refused"; fi
+}
+refused glab mr approve 42
+refused glab mr approve
+refused glab mr -R group/project approve 42
+refused glab merge-request approve 42
+refused glab api -X POST projects/1/merge_requests/42/approve
+refused glab api "projects/1/merge_requests/42/approve?sha=abc"
+refused glab api graphql -f "query=mutation { mergeRequestSetApproved(input: {}) { errors } }"
+refused gh pr review 42 --approve
+refused gh pr review 42 -a -b looks-good
+refused gh pr review -R acme/api 42 -a
+refused gh api repos/acme/api/pulls/42/reviews -f event=APPROVE
+refused gh api graphql -f "query=mutation { addPullRequestReview(input: {event: APPROVE}) { clientMutationId } }"
+runs glab mr list
+runs glab mr view 42
+runs glab mr create --fill
+runs glab mr note 42 -m "two findings below"
+runs glab mr revoke 42
+runs glab api projects/1/merge_requests/42/approvals
+runs glab api projects/1/merge_requests/42/approval_state
+runs glab issue note 7 -m approve
+runs gh pr review 42 --comment -b "two findings below"
+runs gh pr review 42 -c -b fine
+runs gh pr review -Racme/api 42 --request-changes -b no
+runs gh pr create --fill
+runs gh pr create --fill -a @me
+runs gh api repos/acme/api/pulls/42/reviews --jq '.[] | select(.state=="APPROVED")'
+runs gh api repos/acme/api/pulls/42/reviews -f event=COMMENT -f body=fine
+
 # acli: the wrapper logs in once per credential with the token on stdin.
 cat >"$tmp/fake-acli" <<'FAKE'
 #!/usr/bin/env bash
