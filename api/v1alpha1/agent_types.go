@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -248,13 +249,24 @@ func (a *Agent) SetDisabled(disabled bool) {
 // normal control; this only stops a wedged pod living forever. Unset → 30m
 // (2h on the "coding" base image).
 //
-// Both are annotations for the reasons AnnotationDisabled is: pod sizing must
-// not change the spec hash secret grants are bound to, and a new spec field
+// AnnotationTurnTimeout sets how long the agent may work on ONE message before
+// it is stopped with "that took too long": a Go duration such as "20m". Unset →
+// the runner's default (8m; 20m in the "coding" base image). A log search or a
+// build regularly needs more than 8 minutes, and a turn that is cut off loses
+// the work it had not yet reported. The session ceiling is raised to cover it.
+//
+// All three are annotations for the reasons AnnotationDisabled is: pod sizing
+// must not change the spec hash secret grants are bound to, and a new spec field
 // would be silently pruned on installs that self-update without a CRD upgrade.
 const (
 	AnnotationResources          = "claw.run/resources"
 	AnnotationMaxSessionDuration = "claw.run/max-session-duration"
+	AnnotationTurnTimeout        = "claw.run/turn-timeout"
 )
+
+// MaxTurnTimeout bounds AnnotationTurnTimeout: a turn is one model
+// conversation holding one pod, so a typo ("200h") must not pin a pod for days.
+const MaxTurnTimeout = 2 * time.Hour
 
 // Resources returns the agent's pod sizing override, or nil when none is set.
 // A malformed annotation returns an error (and nil) so the caller can log it
@@ -288,6 +300,25 @@ func (a *Agent) SetResources(res corev1.ResourceRequirements) error {
 // unset); the Job builder parses it.
 func (a *Agent) MaxSessionDuration() string {
 	return a.Annotations[AnnotationMaxSessionDuration]
+}
+
+// TurnTimeout returns the agent's per-message time budget from
+// AnnotationTurnTimeout, or 0 when it is unset. A value that does not parse, is
+// under a minute or is over MaxTurnTimeout returns an error (and 0) so the
+// caller can log it and launch with the default rather than fail the run.
+func (a *Agent) TurnTimeout() (time.Duration, error) {
+	raw := a.Annotations[AnnotationTurnTimeout]
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("annotation %s: %w", AnnotationTurnTimeout, err)
+	}
+	if d < time.Minute || d > MaxTurnTimeout {
+		return 0, fmt.Errorf("annotation %s: %s is outside 1m to %s", AnnotationTurnTimeout, raw, MaxTurnTimeout)
+	}
+	return d, nil
 }
 
 func init() {

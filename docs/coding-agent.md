@@ -199,7 +199,9 @@ Both work on any agent, not only this one. Values you give are layered over the
 defaults per resource.
 
 **Timeouts.** One turn may run for 20 minutes (`CLAW_TURN_TIMEOUT` in the
-image). The seeded agent stays warm for 15 minutes after a reply; when it goes
+image); other images get 8. To change it for one agent, on any image, set
+`claw.run/turn-timeout: 30m` (1m to 2h) next to the annotations above. The
+session ceiling is raised to cover it. The seeded agent stays warm for 15 minutes after a reply; when it goes
 idle the workspace is gone, and a later message in the thread starts a fresh pod
 with the conversation replayed as text.
 

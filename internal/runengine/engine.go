@@ -400,6 +400,13 @@ func (e *Engine) launch(ctx context.Context, run store.Run, agent *clawv1alpha1.
 		lg.Error(err, "ignoring malformed pod sizing annotation")
 	}
 	workloads.ApplyAgentOverrides(job, res, agent.MaxSessionDuration())
+	// The agent's own per-message budget (the default 8 minutes is short for a
+	// log search). A Streams task below replaces it with the binding's budget.
+	turn, err := agent.TurnTimeout()
+	if err != nil {
+		lg.Error(err, "ignoring malformed turn timeout annotation")
+	}
+	workloads.ApplyTurnTimeout(job, turn)
 	// A Streams work item runs as an autonomous task: task persona +
 	// submit_result tool, and the binding's time budget instead of the chat
 	// turn's (DESIGN.md §25).

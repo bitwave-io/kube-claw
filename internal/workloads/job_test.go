@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -109,6 +110,44 @@ func TestApplyTaskMode(t *testing.T) {
 	ApplyTaskMode(job2, "streams", time.Minute)
 	if got := *job2.Spec.ActiveDeadlineSeconds; got != 1800 {
 		t.Fatalf("deadline = %d, want the 1800s default kept", got)
+	}
+}
+
+func TestApplyTurnTimeout(t *testing.T) {
+	run := store.Run{ID: "run-tt", AgentName: "triage", AgentNamespace: "claw-agents"}
+	turnEnv := func(job *batchv1.Job) []string {
+		var out []string
+		for _, e := range job.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "CLAW_TURN_TIMEOUT" {
+				out = append(out, e.Value)
+			}
+		}
+		return out
+	}
+
+	// Unset → no env (the runner keeps its default) and the 30m ceiling stays.
+	job := BuildRunJob(run, "img", "http://c", "x", "", "", "", "")
+	ApplyTurnTimeout(job, 0)
+	if got := turnEnv(job); len(got) != 0 || *job.Spec.ActiveDeadlineSeconds != 1800 {
+		t.Fatalf("unset: env=%v deadline=%d, want none and 1800", got, *job.Spec.ActiveDeadlineSeconds)
+	}
+
+	// A short budget sets the env and leaves the larger ceiling alone.
+	ApplyTurnTimeout(job, 20*time.Minute)
+	if got := turnEnv(job); len(got) != 1 || got[0] != "20m0s" || *job.Spec.ActiveDeadlineSeconds != 1800 {
+		t.Fatalf("20m: env=%v deadline=%d, want [20m0s] and 1800", got, *job.Spec.ActiveDeadlineSeconds)
+	}
+
+	// A budget longer than the ceiling raises it: the pod must outlive the turn.
+	ApplyTurnTimeout(job, 45*time.Minute)
+	if got := turnEnv(job); len(got) != 1 || got[0] != "45m0s" || *job.Spec.ActiveDeadlineSeconds != 3000 {
+		t.Fatalf("45m: env=%v deadline=%d, want one entry [45m0s] and 3000", got, *job.Spec.ActiveDeadlineSeconds)
+	}
+
+	// A Streams task's budget replaces the agent's; it does not add a second entry.
+	ApplyTaskMode(job, "streams", 10*time.Minute)
+	if got := turnEnv(job); len(got) != 1 || got[0] != "10m0s" || *job.Spec.ActiveDeadlineSeconds != 3000 {
+		t.Fatalf("task: env=%v deadline=%d, want one entry [10m0s] and the ceiling kept", got, *job.Spec.ActiveDeadlineSeconds)
 	}
 }
 

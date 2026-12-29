@@ -70,11 +70,32 @@ func ApplyTaskMode(job *batchv1.Job, trigger string, turnTimeout time.Duration) 
 		turnTimeout = 25 * time.Minute
 	}
 	c := &job.Spec.Template.Spec.Containers[0]
-	c.Env = append(c.Env,
-		corev1.EnvVar{Name: "CLAW_TRIGGER", Value: trigger},
-		corev1.EnvVar{Name: "CLAW_TURN_TIMEOUT", Value: turnTimeout.String()},
-	)
-	deadline := int64((turnTimeout + 5*time.Minute) / time.Second)
+	c.Env = append(c.Env, corev1.EnvVar{Name: "CLAW_TRIGGER", Value: trigger})
+	ApplyTurnTimeout(job, turnTimeout)
+}
+
+// ApplyTurnTimeout sets the runner's time budget for one turn
+// (CLAW_TURN_TIMEOUT, which overrides the image's own value) and raises the
+// Job's hard deadline to cover it plus startup/settle headroom, so the pod is
+// not killed in the middle of a turn it was allowed to take. It never lowers
+// the deadline. No-op for d <= 0: the runner keeps its default (8m, or what the
+// image sets). Call it AFTER ApplyAgentOverrides, which sets the deadline
+// outright.
+func ApplyTurnTimeout(job *batchv1.Job, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c := &job.Spec.Template.Spec.Containers[0]
+	set := false
+	for i := range c.Env {
+		if c.Env[i].Name == "CLAW_TURN_TIMEOUT" {
+			c.Env[i].Value, set = d.String(), true
+		}
+	}
+	if !set {
+		c.Env = append(c.Env, corev1.EnvVar{Name: "CLAW_TURN_TIMEOUT", Value: d.String()})
+	}
+	deadline := int64((d + 5*time.Minute) / time.Second)
 	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds < deadline {
 		job.Spec.ActiveDeadlineSeconds = &deadline
 	}
