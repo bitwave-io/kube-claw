@@ -256,6 +256,10 @@ func (s *Server) adminHandler() http.Handler {
 	mux.HandleFunc("POST /v1/runs", s.createRun)
 	mux.HandleFunc("GET /v1/runs", s.listRuns)
 	mux.HandleFunc("GET /v1/runs/{id}", s.getRun)
+	// MCP endpoint: kube-claw as a tool for another agent (mcp.go).
+	mux.HandleFunc("POST /mcp", s.serveMCP)
+	mux.HandleFunc("GET /mcp", s.mcpNoStream)
+	mux.HandleFunc("DELETE /mcp", s.mcpNoStream)
 	// Secrets.
 	mux.HandleFunc("POST /v1/secrets", s.createSecret)
 	mux.HandleFunc("GET /v1/secrets/{name}/metadata", s.secretMetadata)

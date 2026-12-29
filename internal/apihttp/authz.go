@@ -53,6 +53,9 @@ var memberRoutes = map[string]bool{
 	"POST /ui/streams/poll":             true,
 	"POST /ui/streams/delete":           true,
 	"GET /v1/version":                   true,
+	// The MCP endpoint (mcp.go): running agents is what members are for. It
+	// reads only runs that were started through it.
+	"POST /mcp": true,
 }
 
 var memberPrefixes = []string{"GET /ui/static/"}
